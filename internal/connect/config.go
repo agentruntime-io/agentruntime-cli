@@ -4,8 +4,9 @@
 // It speaks version 1 of the Edge frames on wss://router.agentruntime.io/v1/edge/connect with the endpoint's own key
 // (Authorization: Bearer are_…). Local MCP servers are announced as mcp_server resources: the platform forwards MCP
 // calls for them as mcp_request frames, which this package sends to the local URL and answers with mcp_response.
-// device resources run configured local programs for their commands, and may run a source program whose output
-// lines become events and state reports (the Raspberry Pi case).
+// device resources run configured local programs for their commands, may run a source program whose output
+// lines become events and state reports (the Raspberry Pi case), and may run a desired program that applies the
+// desired state set in the cloud (Edge Phase 3).
 package connect
 
 import (
@@ -80,6 +81,17 @@ type Device struct {
 	StateSchema json.RawMessage    `json:"state_schema,omitempty"`
 	// Source is an optional long-running program; each line it prints is one event or state report (see source.go).
 	Source *Program `json:"source,omitempty"`
+	// Desired is an optional program that applies the desired state set in the cloud (see desired.go).
+	Desired *DesiredProgram `json:"desired,omitempty"`
+}
+
+// DesiredProgram applies a desired state: it gets the desired state (only the keys to set) as JSON on stdin and
+// prints the device's state afterwards as a JSON object, or nothing (the last reported state with the desired keys
+// set is reported). A non-zero exit means it was not applied.
+type DesiredProgram struct {
+	Run     []string `json:"run"`
+	Dir     string   `json:"dir,omitempty"`
+	Timeout Duration `json:"timeout,omitempty"`
 }
 
 // Command is one device command and the program that runs it.
@@ -287,6 +299,17 @@ func (c *Config) validate() error {
 		}
 		if d.Source != nil && len(d.Events) == 0 && absentJSON(d.StateSchema) {
 			add("%s.source: declare events or a state_schema for the source to report", where)
+		}
+		if d.Desired != nil {
+			if len(d.Desired.Run) == 0 || strings.TrimSpace(d.Desired.Run[0]) == "" {
+				add("%s.desired.run must name a program", where)
+			}
+			if absentJSON(d.StateSchema) {
+				add("%s.desired: declare a state_schema (the desired state is checked against it)", where)
+			}
+			if d.Desired.Timeout < 0 || time.Duration(d.Desired.Timeout) > maxCmdTimeout {
+				add("%s.desired.timeout must be between 0 and %s", where, maxCmdTimeout)
+			}
 		}
 	}
 	if len(problems) == 0 {

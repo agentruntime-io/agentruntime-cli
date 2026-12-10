@@ -24,6 +24,7 @@ const (
 	envResource     = "AGENTRUNTIME_EDGE_RESOURCE"
 	envCommand      = "AGENTRUNTIME_EDGE_COMMAND"
 	envCommandID    = "AGENTRUNTIME_EDGE_COMMAND_ID"
+	envDesired      = "AGENTRUNTIME_EDGE_DESIRED"
 	errExpired      = "expired"
 	errUnknownCmd   = "unknown_command"
 	errNotAccepted  = "not_accepted"
@@ -57,10 +58,14 @@ type deviceRunner struct {
 	mu      sync.Mutex
 	answers [dedupWindow]storedAnswer
 	next    int
+
+	// The latest desired state not yet applied (latest wins); desiredReady wakes run.
+	desired      json.RawMessage
+	desiredReady chan struct{}
 }
 
 func newDeviceRunner(c *Client, d Device) *deviceRunner {
-	return &deviceRunner{c: c, dev: d, queue: make(chan cmdJob, commandQueue)}
+	return &deviceRunner{c: c, dev: d, queue: make(chan cmdJob, commandQueue), desiredReady: make(chan struct{}, 1)}
 }
 
 func (d *deviceRunner) enqueue(j cmdJob) {
@@ -78,6 +83,14 @@ func (d *deviceRunner) run(ctx context.Context) {
 			return
 		case j := <-d.queue:
 			d.handle(ctx, j)
+		case <-d.desiredReady:
+			d.mu.Lock()
+			state := d.desired
+			d.desired = nil
+			d.mu.Unlock()
+			if state != nil {
+				d.applyDesired(ctx, state)
+			}
 		}
 	}
 }
@@ -168,17 +181,36 @@ func (d *deviceRunner) handle(ctx context.Context, j cmdJob) {
 // runProgram runs the command's program without a shell: args as JSON on stdin, the result as JSON on stdout. It
 // returns the result, or an error code for the ack.
 func (d *deviceRunner) runProgram(ctx context.Context, j cmdJob, cmd Command, args []byte) (json.RawMessage, string) {
-	timeout := time.Duration(cmd.Timeout)
+	out, errCode := d.execProgram(ctx, cmd.Run, cmd.Dir, cmd.Timeout, args,
+		envResource+"="+d.dev.Key, envCommand+"="+j.command, envCommandID+"="+j.id)
+	if errCode != "" {
+		return nil, errCode
+	}
+	switch {
+	case len(out) == 0:
+		return json.RawMessage(`{}`), ""
+	case out[0] == '{' && json.Valid(out):
+		return json.RawMessage(out), ""
+	default:
+		b, _ := json.Marshal(map[string]string{"output": string(out)})
+		return b, ""
+	}
+}
+
+// execProgram runs a program without a shell, stdin on its standard input, and returns its trimmed standard output,
+// or an error code: timeout, result_too_large, run_failed: ..., the program's {"error":"..."}, or its exit status
+// with the last line of its standard error.
+func (d *deviceRunner) execProgram(ctx context.Context, run []string, dir string, limit Duration, stdin []byte, env ...string) ([]byte, string) {
+	timeout := time.Duration(limit)
 	if timeout <= 0 {
 		timeout = defaultCmdTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	p := exec.CommandContext(ctx, cmd.Run[0], cmd.Run[1:]...)
-	p.Dir = d.c.cfg.resolveDir(cmd.Dir)
-	p.Env = append(d.c.cfg.childEnv(),
-		envResource+"="+d.dev.Key, envCommand+"="+j.command, envCommandID+"="+j.id)
-	p.Stdin = bytes.NewReader(args)
+	p := exec.CommandContext(ctx, run[0], run[1:]...)
+	p.Dir = d.c.cfg.resolveDir(dir)
+	p.Env = append(d.c.cfg.childEnv(), env...)
+	p.Stdin = bytes.NewReader(stdin)
 	stdout := &capBuffer{max: maxResultBytes + 1}
 	stderr := &capBuffer{max: maxStderrBytes}
 	p.Stdout, p.Stderr = stdout, stderr
@@ -209,15 +241,7 @@ func (d *deviceRunner) runProgram(ctx context.Context, j cmdJob, cmd Command, ar
 	if stdout.overflow {
 		return nil, errResultTooBig
 	}
-	switch {
-	case len(out) == 0:
-		return json.RawMessage(`{}`), ""
-	case out[0] == '{' && json.Valid(out):
-		return json.RawMessage(out), ""
-	default:
-		b, _ := json.Marshal(map[string]string{"output": string(out)})
-		return b, ""
-	}
+	return out, ""
 }
 
 func lastLine(b []byte) string {

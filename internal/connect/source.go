@@ -102,6 +102,16 @@ func (o *outbox) setState(resource string, state json.RawMessage) {
 	o.poke()
 }
 
+// lastState is the latest state of a resource (reported or waiting), or nil.
+func (o *outbox) lastState(resource string) json.RawMessage {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if s := o.states[resource]; s != nil {
+		return s.state
+	}
+	return nil
+}
+
 // onWelcome marks every known state for sending again: a new connection starts without it.
 func (o *outbox) onWelcome() {
 	o.mu.Lock()

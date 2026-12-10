@@ -600,6 +600,12 @@ listens on the internet and no tunnel is needed, so a computer or Raspberry Pi b
   (`{"error":"…"}` on stdout names the error).
 - **Events and state** come from an optional `source` program: each line it prints is one event
   (`{"event":"motion","key":"m-17","payload":{}}`) or one state report (`{"state":{"relay":true}}`).
+- **Desired state** set in the cloud (a workflow's `device_set_desired_state`, or the Console) runs an optional
+  `desired` program: it gets the desired keys as JSON on stdin (`AGENTRUNTIME_EDGE_DESIRED=1` in its
+  environment), applies them, and prints the device's state as a JSON object, which is reported; if it prints
+  nothing, the last state with the desired keys set is reported. A non-zero exit means not applied (nothing is
+  reported). It runs after every connect and every change, one at a time with the device's commands, so make it
+  idempotent. It needs a `state_schema`.
 
 The key is never a flag. The config names its source: `key_env` (default `AGENTRUNTIME_EDGE_KEY`),
 `key_file`, or `key`. Programs started by `connect` do not get the key's variable.
@@ -616,7 +622,9 @@ The key is never a flag. The config names its source: `key_env` (default `AGENTR
      "commands": {"set_led": {"class": "undoable", "run": ["python3", "led.py"], "timeout": "10s",
        "input_schema": {"type": "object", "properties": {"on": {"type": "boolean"}}, "required": ["on"]}}},
      "events": {"motion": {}},
-     "source": {"run": ["python3", "watch_motion.py"]}}
+     "state_schema": {"type": "object", "properties": {"led": {"type": "boolean"}}},
+     "source": {"run": ["python3", "watch_motion.py"]},
+     "desired": {"run": ["python3", "apply_state.py"], "timeout": "10s"}}
   ]
 }
 ```
@@ -629,8 +637,8 @@ agentruntime connect --config ./edge.json -v
 
 On connect it prints what the platform accepted; commands that are new or loosened wait for approval in the
 Console and are refused until then. It reconnects with backoff and jitter, answers each command id once
-(a repeated id gets the stored answer), refuses a command whose `ttl_ms` has passed, and stops when the key is
-revoked. Device frames are limited to 64 KB. MCP calls and answers may be larger when the platform allows it
+(a repeated id gets the stored answer, also when the platform asks again after a reconnect about a command whose
+answer it missed), refuses a command whose `ttl_ms` has passed, and stops when the key is revoked. Device frames are limited to 64 KB. MCP calls and answers may be larger when the platform allows it
 (4 MB by default; `connect` prints the limit on connect); an answer over the limit is returned to the caller
 as a 502 with a JSON-RPC error.
 

@@ -54,6 +54,16 @@ func helperMain(mode string, args []string) int {
 		return 1
 	case "text":
 		fmt.Println("plain words")
+	case "desired":
+		// Applies the desired state and prints the device's reading.
+		in, _ := io.ReadAll(os.Stdin)
+		var d map[string]any
+		_ = json.Unmarshal(in, &d)
+		d["by"] = "program"
+		d["flag"] = os.Getenv(envDesired)
+		out, _ := json.Marshal(d)
+		fmt.Println(string(out))
+	case "silent":
 	case "sleep":
 		time.Sleep(5 * time.Second)
 	case "source":

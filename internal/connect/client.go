@@ -336,6 +336,9 @@ type inbound struct {
 	Message    string              `json:"message"`
 	Reason     string              `json:"reason"`
 	Limits     *frameLimits        `json:"limits"`
+	// State is a desired frame's state; Recheck a welcome's command ids to answer again (Edge Phase 3).
+	State   json.RawMessage `json:"state"`
+	Recheck []string        `json:"recheck"`
 }
 
 func (c *Client) runSession(ctx context.Context, ws *websocket.Conn) sessionResult {
@@ -435,6 +438,9 @@ func (c *Client) runSession(ctx context.Context, ws *websocket.Conn) sessionResu
 			if first {
 				close(welcomed)
 			}
+			c.answerRecheck(s, f.Recheck)
+		case "desired":
+			c.onDesired(f)
 		case "command":
 			c.onCommand(s, f, time.Now())
 		case "mcp_request":

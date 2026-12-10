@@ -32,6 +32,9 @@ Workflows can then use:
     with its arguments as JSON on stdin; a JSON object on stdout is the result
   - device events and state: an optional source program prints one JSON line per
     event ({"event":"motion","key":"m-1","payload":{}}) or state ({"state":{...}})
+  - desired state: an optional desired program gets the state set in the cloud (only
+    the keys to set) as JSON on stdin, applies it, and prints the device's state as a
+    JSON object (or nothing: the desired keys are reported); needs a state_schema
 
 The key never goes on the command line. The config names its source: key_env (an
 environment variable, AGENTRUNTIME_EDGE_KEY by default), key_file, or key.
@@ -50,7 +53,9 @@ Config (JSON), default ` + "`<user config dir>/agentruntime/connect.json`" + `:
          "input_schema": {"type": "object", "properties": {"on": {"type": "boolean"}}, "required": ["on"]},
          "run": ["python3", "led.py"], "timeout": "10s"}},
        "events": {"motion": {}},
-       "source": {"run": ["python3", "watch_motion.py"]}}
+       "state_schema": {"type": "object", "properties": {"led": {"type": "boolean"}}},
+       "source": {"run": ["python3", "watch_motion.py"]},
+       "desired": {"run": ["python3", "apply_state.py"], "timeout": "10s"}}
     ]
   }
 
