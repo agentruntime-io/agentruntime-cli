@@ -1,0 +1,117 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/spf13/cobra"
+
+	"github.com/agentruntime-io/agentruntime-cli/internal/connect"
+	"github.com/agentruntime-io/agentruntime-cli/internal/render"
+	"github.com/agentruntime-io/agentruntime-cli/internal/version"
+)
+
+func (a *App) connectCmd() *cobra.Command {
+	var cfgPath string
+	var check, verbose bool
+	cmd := &cobra.Command{
+		Use:   "connect",
+		Short: "Connect this computer to AgentRuntime Edge: local MCP servers and programs for workflows, no tunnel",
+		Long: `connect keeps one outbound AgentRuntime Edge connection for this computer, with an
+endpoint key made in the Console (Devices) or with the Platform MCP edge_* tools.
+
+Workflows can then use:
+  - local MCP servers (mcp_servers): calls arrive over the connection and are sent to
+    the local URL; nothing listens on the internet and no tunnel is needed
+  - device commands (devices): each command runs a local program, without a shell,
+    with its arguments as JSON on stdin; a JSON object on stdout is the result
+  - device events and state: an optional source program prints one JSON line per
+    event ({"event":"motion","key":"m-1","payload":{}}) or state ({"state":{...}})
+
+The key never goes on the command line. The config names its source: key_env (an
+environment variable, AGENTRUNTIME_EDGE_KEY by default), key_file, or key.
+
+Config (JSON), default ` + "`<user config dir>/agentruntime/connect.json`" + `:
+
+  {
+    "key_env": "AGENTRUNTIME_EDGE_KEY",
+    "mcp_servers": [
+      {"key": "files", "name": "Local files", "url": "http://127.0.0.1:8000/mcp",
+       "headers_env": {"Authorization": "LOCAL_MCP_AUTH"}}
+    ],
+    "devices": [
+      {"key": "pi", "name": "Raspberry Pi",
+       "commands": {"set_led": {"class": "undoable",
+         "input_schema": {"type": "object", "properties": {"on": {"type": "boolean"}}, "required": ["on"]},
+         "run": ["python3", "led.py"], "timeout": "10s"}},
+       "events": {"motion": {}},
+       "source": {"run": ["python3", "watch_motion.py"]}}
+    ]
+  }
+
+Only what the platform accepts (shown on connect) is usable; new or loosened commands
+wait for approval in the Console. Reconnects with backoff; stops when the key is revoked.`,
+		Example: `  agentruntime connect --check                 # check the config, print the capability document
+  agentruntime connect                         # connect with the default config
+  agentruntime connect --config ./edge.json -v`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cfgPath == "" {
+				p, err := connect.DefaultConfigPath()
+				if err != nil {
+					return &ExitErr{Code: ExitUsage, Err: err}
+				}
+				cfgPath = p
+			}
+			cfg, err := connect.LoadConfig(cfgPath)
+			if err != nil {
+				return &ExitErr{Code: ExitUsage, Err: err}
+			}
+			if check {
+				doc, err := cfg.CapabilityDocument()
+				if err != nil {
+					return &ExitErr{Code: ExitUsage, Err: err}
+				}
+				fmt.Fprintf(a.Err, "config %s is valid; %d MCP server(s), %d device(s); the key is read from %s\n",
+					cfgPath, len(cfg.MCPServers), len(cfg.Devices), cfg.KeySource())
+				return render.JSON(a.Out, rawJSON(doc))
+			}
+			key, err := cfg.ResolveKey(os.Getenv)
+			if err != nil {
+				return &ExitErr{Code: ExitUsage, Err: err}
+			}
+			base := cmd.Context()
+			if base == nil {
+				base = context.Background()
+			}
+			// No --timeout here: connect runs until stopped.
+			ctx, stop := signal.NotifyContext(base, os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			err = connect.Run(ctx, connect.Options{
+				Config:  cfg,
+				Key:     key,
+				Version: version.Version,
+				Logger:  log.New(a.Err, "", log.LstdFlags),
+				Verbose: verbose,
+			})
+			if errors.Is(err, connect.ErrRevoked) {
+				return &ExitErr{Code: ExitError, Err: err}
+			}
+			return err
+		},
+	}
+	cmd.Flags().StringVarP(&cfgPath, "config", "c", "", "connect config file (default <user config dir>/agentruntime/connect.json)")
+	cmd.Flags().BoolVar(&check, "check", false, "check the config and print the capability document, without connecting")
+	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "log every frame type (never payloads or the key)")
+	return cmd
+}
+
+// rawJSON prints pre-encoded JSON through render.JSON.
+type rawJSON []byte
+
+func (r rawJSON) MarshalJSON() ([]byte, error) { return r, nil }
