@@ -1,0 +1,588 @@
+package connect
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math/rand/v2"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+const (
+	protocolVersion = 1
+	// maxFrameBytes caps every frame in both directions (Edge Phase 2 spec section 9). The relay answers a larger
+	// frame with frame_too_large and closes the socket for one over 256 KB, so nothing larger is ever sent.
+	maxFrameBytes = 64 * 1024
+	maxJSONDepth  = 32
+	readLimit     = 1 << 20 // frames above maxFrameBytes are read and ignored, not fatal
+
+	// Timers of spec section 3.6.
+	idleTimeout      = 90 * time.Second // no frame at all: reconnect
+	handshakeTimeout = 30 * time.Second // TCP, TLS and WebSocket upgrade
+	welcomeTimeout   = 30 * time.Second // hello sent, no welcome
+	backoffCap       = 60 * time.Second
+	writeTimeout     = 10 * time.Second
+
+	maxConcurrentMCP = 16
+)
+
+// Close reasons of the close frame.
+const (
+	closeRevoked        = "revoked"
+	closeRotated        = "rotated"
+	closeReplaced       = "replaced"
+	closeServerShutdown = "server_shutdown"
+)
+
+// ErrRevoked is returned by Run after the platform closed the connection with reason revoked: the key is dead and
+// reconnecting with it is pointless (and refused).
+var ErrRevoked = errors.New("the platform revoked this endpoint key; create or rotate a key and update the config")
+
+// Options configure Run.
+type Options struct {
+	Config  *Config
+	Key     string // the endpoint key (are_…); see Config.ResolveKey
+	Version string // reported as the hello's fw
+	Logger  *log.Logger
+	Verbose bool // log every frame type (never payloads)
+
+	// Test seams; zero values mean the spec's timers.
+	IdleTimeout, HandshakeTimeout, WelcomeTimeout time.Duration
+	Backoff                                       func(failures int) time.Duration
+	Dialer                                        *websocket.Dialer
+}
+
+// Client keeps one Edge connection.
+type Client struct {
+	opts    Options
+	cfg     *Config
+	log     *log.Logger
+	caps    json.RawMessage
+	devices map[string]*deviceRunner
+	mcp     map[string]*mcpProxy
+	out     *outbox
+
+	mu       sync.Mutex
+	cur      *session // the session that received welcome, nil otherwise
+	accepted map[string][]string
+	endpoint string
+}
+
+// New checks the options and prepares a client.
+func New(opts Options) (*Client, error) {
+	if opts.Config == nil {
+		return nil, errors.New("connect: no config")
+	}
+	if err := checkKey(opts.Key); err != nil {
+		return nil, err
+	}
+	if opts.Logger == nil {
+		opts.Logger = log.New(io.Discard, "", 0)
+	}
+	if opts.Version == "" {
+		opts.Version = "dev"
+	}
+	caps, err := opts.Config.CapabilityDocument()
+	if err != nil {
+		return nil, err
+	}
+	c := &Client{opts: opts, cfg: opts.Config, log: opts.Logger, caps: caps, devices: map[string]*deviceRunner{}, mcp: map[string]*mcpProxy{}}
+	c.out = newOutbox(c)
+	for i := range opts.Config.MCPServers {
+		m := opts.Config.MCPServers[i]
+		c.mcp[m.Key] = newMCPProxy(m, opts.Version)
+	}
+	for i := range opts.Config.Devices {
+		d := opts.Config.Devices[i]
+		c.devices[d.Key] = newDeviceRunner(c, d)
+	}
+	return c, nil
+}
+
+// Run connects and keeps the connection until ctx ends (nil) or the key is revoked (ErrRevoked).
+func Run(ctx context.Context, opts Options) error {
+	c, err := New(opts)
+	if err != nil {
+		return err
+	}
+	return c.Run(ctx)
+}
+
+func (c *Client) timer(v, def time.Duration) time.Duration {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+// backoffDelay is spec section 3.6: a random wait in [cap/2, cap] with cap = min(60 s, 2^(n+1) s), n the failures
+// since the last welcome.
+func backoffDelay(failures int) time.Duration {
+	capD := backoffCap
+	if failures < 6 {
+		capD = time.Duration(1<<(failures+1)) * time.Second
+		if capD > backoffCap {
+			capD = backoffCap
+		}
+	}
+	half := capD / 2
+	return half + time.Duration(rand.Int64N(int64(half)+1))
+}
+
+// Run is the connection loop.
+func (c *Client) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+
+	for _, d := range c.devices {
+		wg.Add(1)
+		go func(d *deviceRunner) { defer wg.Done(); d.run(ctx) }(d)
+		if d.dev.Source != nil {
+			wg.Add(1)
+			go func(d *deviceRunner) { defer wg.Done(); runSource(ctx, c, d) }(d)
+		}
+	}
+	wg.Add(1)
+	go func() { defer wg.Done(); c.out.run(ctx) }()
+
+	backoff := c.opts.Backoff
+	if backoff == nil {
+		backoff = backoffDelay
+	}
+	failures := 0
+	c.log.Printf("connect: connecting to %s with %d resource(s); key from %s", c.cfg.URL, len(c.mcp)+len(c.devices), c.cfg.KeySource())
+	for first := true; ; first = false {
+		if !first {
+			wait := backoff(failures)
+			if failures < 250 {
+				failures++
+			}
+			c.log.Printf("connect: reconnecting in %s", wait.Round(10*time.Millisecond))
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(wait):
+			}
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		ws, status, err := c.dial(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			switch status {
+			case http.StatusUnauthorized:
+				c.log.Printf("connect: the platform refused the endpoint key (401): it is wrong, unknown or revoked; retrying with backoff")
+			case http.StatusServiceUnavailable:
+				c.log.Printf("connect: the platform cannot check the key now (503)")
+			default:
+				c.log.Printf("connect: connect failed: %v", err)
+			}
+			continue
+		}
+		res := c.runSession(ctx, ws)
+		if res.welcomed {
+			failures = 0
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		switch res.closeReason {
+		case closeRevoked:
+			c.log.Printf("connect: the platform closed the connection: revoked")
+			return ErrRevoked
+		case closeRotated, closeReplaced:
+			// The key is dead (rotated) or another connection holds it (replaced): wait at least 30 s.
+			if failures < 5 {
+				failures = 5
+			}
+		}
+	}
+}
+
+func (c *Client) dial(ctx context.Context) (*websocket.Conn, int, error) {
+	d := c.opts.Dialer
+	if d == nil {
+		d = &websocket.Dialer{Proxy: http.ProxyFromEnvironment}
+	}
+	dd := *d
+	dd.HandshakeTimeout = c.timer(c.opts.HandshakeTimeout, handshakeTimeout)
+	h := http.Header{}
+	h.Set("Authorization", "Bearer "+c.opts.Key)
+	h.Set("User-Agent", "agentruntime-cli/"+c.opts.Version+" (connect)")
+	dctx, cancel := context.WithTimeout(ctx, dd.HandshakeTimeout)
+	defer cancel()
+	ws, resp, err := dd.DialContext(dctx, c.cfg.URL, h)
+	status := 0
+	if resp != nil {
+		status = resp.StatusCode
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+	}
+	if err != nil {
+		if status != 0 {
+			return nil, status, fmt.Errorf("HTTP %d", status)
+		}
+		return nil, 0, err
+	}
+	return ws, status, nil
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// One connection.
+
+type session struct {
+	c    *Client
+	ws   *websocket.Conn
+	wmu  sync.Mutex
+	done chan struct{}
+
+	mcpSlots chan struct{}
+}
+
+type sessionResult struct {
+	welcomed    bool
+	closeReason string
+}
+
+// send writes one text frame; frames over the limit are never sent.
+func (s *session) send(frame []byte) error {
+	if len(frame) > maxFrameBytes {
+		return fmt.Errorf("frame of %d bytes is over the 64 KB limit", len(frame))
+	}
+	select {
+	case <-s.done:
+		return errors.New("the connection is closed")
+	default:
+	}
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_ = s.ws.SetWriteDeadline(time.Now().Add(writeTimeout))
+	return s.ws.WriteMessage(websocket.TextMessage, frame)
+}
+
+func (s *session) sendJSON(v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return s.send(b)
+}
+
+type simpleFrame struct {
+	V    int    `json:"v"`
+	Type string `json:"type"`
+	ID   string `json:"id,omitempty"`
+}
+
+type helloFrame struct {
+	V            int             `json:"v"`
+	Type         string          `json:"type"`
+	FW           string          `json:"fw"`
+	Capabilities json.RawMessage `json:"capabilities"`
+}
+
+type inbound struct {
+	V          int                 `json:"v"`
+	Type       string              `json:"type"`
+	ID         string              `json:"id"`
+	EndpointID string              `json:"endpoint_id"`
+	Accepted   map[string][]string `json:"accepted"`
+	Pending    map[string][]string `json:"pending"`
+	Resource   string              `json:"resource"`
+	Command    string              `json:"command"`
+	Args       json.RawMessage     `json:"args"`
+	TTLMs      *float64            `json:"ttl_ms"`
+	Body       json.RawMessage     `json:"body"`
+	Code       string              `json:"code"`
+	Message    string              `json:"message"`
+	Reason     string              `json:"reason"`
+}
+
+func (c *Client) runSession(ctx context.Context, ws *websocket.Conn) sessionResult {
+	s := &session{c: c, ws: ws, done: make(chan struct{}), mcpSlots: make(chan struct{}, maxConcurrentMCP)}
+	var res sessionResult
+	ws.SetReadLimit(readLimit)
+	idle := c.timer(c.opts.IdleTimeout, idleTimeout)
+
+	// Hang up when ctx ends, or when no welcome came in time.
+	stop := make(chan struct{})
+	defer close(stop)
+	welcomed := make(chan struct{})
+	go func() {
+		t := time.NewTimer(c.timer(c.opts.WelcomeTimeout, welcomeTimeout))
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			s.wmu.Lock()
+			_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "client stopping"), time.Now().Add(time.Second))
+			s.wmu.Unlock()
+			_ = ws.Close()
+		case <-t.C:
+			c.log.Printf("connect: no welcome within %s; reconnecting", c.timer(c.opts.WelcomeTimeout, welcomeTimeout))
+			_ = ws.Close()
+			<-stop
+		case <-welcomed:
+			select {
+			case <-ctx.Done():
+				s.wmu.Lock()
+				_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "client stopping"), time.Now().Add(time.Second))
+				s.wmu.Unlock()
+				_ = ws.Close()
+			case <-stop:
+			}
+		case <-stop:
+		}
+	}()
+	defer func() {
+		close(s.done)
+		c.setReady(nil, nil, "")
+		_ = ws.Close()
+	}()
+
+	_ = ws.SetReadDeadline(time.Now().Add(idle))
+	if err := s.sendJSON(helloFrame{V: protocolVersion, Type: "hello", FW: "agentruntime-cli/" + c.opts.Version, Capabilities: c.caps}); err != nil {
+		c.log.Printf("connect: sending hello failed: %v", err)
+		return res
+	}
+	c.debugf("connect: connected; hello sent")
+
+	for {
+		mt, data, err := ws.ReadMessage()
+		if err != nil {
+			if ctx.Err() == nil && res.closeReason == "" {
+				c.log.Printf("connect: connection ended: %v", shortErr(err))
+			}
+			return res
+		}
+		_ = ws.SetReadDeadline(time.Now().Add(idle))
+		if mt != websocket.TextMessage {
+			continue
+		}
+		if len(data) > maxFrameBytes {
+			c.log.Printf("connect: ignored a frame of %d bytes (over 64 KB)", len(data))
+			continue
+		}
+		if checkJSONDepth(data, maxJSONDepth) != nil {
+			c.log.Printf("connect: ignored a frame that is not valid JSON or nested too deep")
+			continue
+		}
+		var f inbound
+		if err := json.Unmarshal(data, &f); err != nil || f.V != protocolVersion {
+			c.log.Printf("connect: ignored a frame that is not a version 1 frame")
+			continue
+		}
+		c.debugf("connect: <- %s %s", f.Type, f.ID)
+		switch f.Type {
+		case "ping":
+			_ = s.sendJSON(simpleFrame{V: protocolVersion, Type: "pong", ID: f.ID})
+		case "pong":
+		case "welcome":
+			first := !res.welcomed
+			res.welcomed = true
+			c.setReady(s, f.Accepted, f.EndpointID)
+			c.logWelcome(f, first)
+			if first {
+				close(welcomed)
+			}
+		case "command":
+			c.onCommand(s, f, time.Now())
+		case "mcp_request":
+			c.onMCPRequest(ctx, s, f)
+		case "error":
+			if f.ID != "" {
+				c.log.Printf("connect: the platform refused frame %s: %s: %s", truncate(f.ID, 64), truncate(f.Code, 64), truncate(f.Message, 300))
+			} else {
+				c.log.Printf("connect: the platform sent error %s: %s", truncate(f.Code, 64), truncate(f.Message, 300))
+			}
+		case "close":
+			res.closeReason = f.Reason
+			c.log.Printf("connect: the platform is closing the connection: %s", truncate(f.Reason, 64))
+			// Hang up ourselves, so the relay does not wait out its grace period.
+			s.wmu.Lock()
+			_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+			s.wmu.Unlock()
+			return res
+		default:
+			// Unknown types are ignored, so newer servers can add frames.
+		}
+	}
+}
+
+func (c *Client) logWelcome(f inbound, first bool) {
+	var parts []string
+	for _, k := range sortedKeys(f.Accepted) {
+		if cmds := f.Accepted[k]; len(cmds) > 0 {
+			parts = append(parts, fmt.Sprintf("%s %v", k, cmds))
+		} else {
+			parts = append(parts, k)
+		}
+	}
+	msg := "connect: online as endpoint " + f.EndpointID + "; accepted: " + strings.Join(parts, ", ")
+	if len(parts) == 0 {
+		msg = "connect: online as endpoint " + f.EndpointID + "; nothing accepted yet"
+	}
+	if !first {
+		msg = "connect: the accepted set changed; accepted: " + strings.Join(parts, ", ")
+	}
+	c.log.Print(msg)
+	for _, k := range sortedKeys(f.Pending) {
+		c.log.Printf("connect: waiting for approval in the Console: %s %v", k, f.Pending[k])
+	}
+	for _, k := range sortedKeys(c.mcp) {
+		if _, ok := f.Accepted[k]; !ok {
+			c.log.Printf("connect: MCP server %s is not accepted; calls to it are refused", k)
+		}
+	}
+}
+
+func (c *Client) debugf(format string, args ...any) {
+	if c.opts.Verbose {
+		c.log.Printf(format, args...)
+	}
+}
+
+// setReady records the session that received welcome and its accepted set (nil clears both).
+func (c *Client) setReady(s *session, accepted map[string][]string, endpoint string) {
+	c.mu.Lock()
+	if s == nil {
+		c.cur = nil
+	} else {
+		c.cur = s
+		c.accepted = accepted
+		c.endpoint = endpoint
+	}
+	c.mu.Unlock()
+	if s != nil {
+		c.out.onWelcome()
+	}
+	c.out.poke()
+}
+
+// readySession is the session that may send events and state now, or nil.
+func (c *Client) readySession() *session {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cur
+}
+
+// isAccepted reports whether the last welcome accepted the resource and, when command is not empty, the command.
+func (c *Client) isAccepted(resource, command string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cmds, ok := c.accepted[resource]
+	if !ok || command == "" {
+		return ok
+	}
+	for _, n := range cmds {
+		if n == command {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Commands and MCP calls.
+
+type ackFrame struct {
+	V      int             `json:"v"`
+	Type   string          `json:"type"`
+	ID     string          `json:"id"`
+	Status string          `json:"status"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  string          `json:"error,omitempty"`
+}
+
+func (c *Client) onCommand(s *session, f inbound, at time.Time) {
+	if f.ID == "" {
+		c.log.Printf("connect: ignored a command without an id")
+		return
+	}
+	d := c.devices[f.Resource]
+	if d == nil {
+		_ = s.sendJSON(ackFrame{V: protocolVersion, Type: "ack", ID: f.ID, Status: "failed", Error: "unknown_resource"})
+		return
+	}
+	d.enqueue(cmdJob{id: f.ID, command: f.Command, args: f.Args, ttlMs: f.TTLMs, receivedAt: at, send: s.send})
+}
+
+type mcpResponseFrame struct {
+	V      int             `json:"v"`
+	Type   string          `json:"type"`
+	ID     string          `json:"id"`
+	Status int             `json:"status"`
+	Body   json.RawMessage `json:"body,omitempty"`
+}
+
+func (c *Client) onMCPRequest(ctx context.Context, s *session, f inbound) {
+	if f.ID == "" {
+		return
+	}
+	reply := func(status int, body []byte) {
+		frame, err := json.Marshal(mcpResponseFrame{V: protocolVersion, Type: "mcp_response", ID: f.ID, Status: status, Body: body})
+		if err == nil && len(frame) > maxFrameBytes {
+			c.log.Printf("connect: MCP %s: the local answer is %d bytes; an edge frame carries at most 64 KB, so the caller gets 502", f.Resource, len(body))
+			frame, err = json.Marshal(mcpResponseFrame{V: protocolVersion, Type: "mcp_response", ID: f.ID, Status: http.StatusBadGateway,
+				Body: jsonRPCError(requestID(f.Body), -32603, fmt.Sprintf("the local MCP server's answer is %d bytes; an edge frame carries at most 64 KB", len(body)))})
+		}
+		if err != nil {
+			return
+		}
+		if err := s.send(frame); err != nil {
+			c.log.Printf("connect: MCP %s: answer not delivered: %v", f.Resource, err)
+		}
+	}
+	p := c.mcp[f.Resource]
+	if p == nil || !c.isAccepted(f.Resource, "") {
+		reply(http.StatusNotFound, jsonRPCError(requestID(f.Body), -32601, "this endpoint serves no accepted MCP server "+truncate(f.Resource, 64)))
+		return
+	}
+	select {
+	case s.mcpSlots <- struct{}{}:
+	default:
+		reply(http.StatusServiceUnavailable, jsonRPCError(requestID(f.Body), -32603, "too many MCP calls at once on this endpoint"))
+		return
+	}
+	go func() {
+		defer func() { <-s.mcpSlots }()
+		status, body := p.forward(ctx, f.Body)
+		c.debugf("connect: MCP %s %s -> %d (%d bytes)", f.Resource, jsonRPCMethod(f.Body), status, len(body))
+		reply(status, body)
+	}()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Helpers.
+
+func shortErr(err error) string {
+	var ce *websocket.CloseError
+	if errors.As(err, &ce) {
+		if ce.Text != "" {
+			return fmt.Sprintf("closed (%d %s)", ce.Code, ce.Text)
+		}
+		return fmt.Sprintf("closed (%d)", ce.Code)
+	}
+	return truncate(err.Error(), 200)
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}

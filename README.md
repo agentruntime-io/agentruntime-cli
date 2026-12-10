@@ -55,6 +55,7 @@ agentruntime run <workflow-id> --wait
 | Workflows | `run`, `await`, `inspect`, `approve`, `reject`, `workflows`, `runs`, `tasks` |
 | Raw tools | `tools list`, `tools describe`, `tools call` (alias: `call`) |
 | Platform | `catalog`, `tenantdata`, `secrets` (alias `vault`), `pats`, `analytics`, `projects` |
+| Edge | `connect`: local MCP servers and programs for workflows, no tunnel |
 | Maintenance | `upgrade`, `version` |
 
 Run `agentruntime <command> --help` for details and examples.
@@ -584,6 +585,56 @@ read-only: use the room it really lives in. Every command takes `--json` and `--
   the secret is saved. A left-out `--scope` means the workspace room for both steps.
 - With `--json` and settings flags, standard output is one object, `{"saved": {...}, "settings": {...}}`
   (`saved` is `null` when nothing was saved, `settings` is `null` when the settings step failed).
+
+## Connect a computer (AgentRuntime Edge)
+
+`agentruntime connect` keeps one outbound connection from this computer to AgentRuntime Edge, with an
+endpoint key (`are_…`) made in the Console under Devices or with the Platform MCP `edge_*` tools. Nothing
+listens on the internet and no tunnel is needed, so a computer or Raspberry Pi behind a home router works.
+
+- **Local MCP servers** (`mcp_servers`) become workspace MCP servers. Workflow and agent calls arrive over the
+  connection and are sent to the local URL. The platform's credentials never reach the local server; its own
+  credentials come from `headers` or `headers_env` in the config.
+- **Device commands** (`devices[].commands`) run a local program without a shell. The command's arguments
+  arrive as JSON on stdin; a JSON object on stdout is the result; a non-zero exit fails the command
+  (`{"error":"…"}` on stdout names the error).
+- **Events and state** come from an optional `source` program: each line it prints is one event
+  (`{"event":"motion","key":"m-17","payload":{}}`) or one state report (`{"state":{"relay":true}}`).
+
+The key is never a flag. The config names its source: `key_env` (default `AGENTRUNTIME_EDGE_KEY`),
+`key_file`, or `key`. Programs started by `connect` do not get the key's variable.
+
+```json
+{
+  "key_env": "AGENTRUNTIME_EDGE_KEY",
+  "mcp_servers": [
+    {"key": "files", "name": "Local files", "url": "http://127.0.0.1:8000/mcp",
+     "headers_env": {"Authorization": "LOCAL_MCP_AUTH"}}
+  ],
+  "devices": [
+    {"key": "pi", "name": "Raspberry Pi",
+     "commands": {"set_led": {"class": "undoable", "run": ["python3", "led.py"], "timeout": "10s",
+       "input_schema": {"type": "object", "properties": {"on": {"type": "boolean"}}, "required": ["on"]}}},
+     "events": {"motion": {}},
+     "source": {"run": ["python3", "watch_motion.py"]}}
+  ]
+}
+```
+
+```sh
+agentruntime connect --check                 # check the config and print the capability document
+agentruntime connect                         # default config: <user config dir>/agentruntime/connect.json
+agentruntime connect --config ./edge.json -v
+```
+
+On connect it prints what the platform accepted; commands that are new or loosened wait for approval in the
+Console and are refused until then. It reconnects with backoff and jitter, answers each command id once
+(a repeated id gets the stored answer), refuses a command whose `ttl_ms` has passed, and stops when the key is
+revoked. Frames are limited to 64 KB, so an MCP answer larger than that is returned to the caller as a 502
+with a JSON-RPC error.
+
+The end-to-end test runs `connect` against the relay from `agentruntime-mcp-go` with a fake control backend.
+It is its own module, so the CLI does not depend on the relay: `cd e2e && go test ./...`.
 
 ## Scripting and coding agents
 

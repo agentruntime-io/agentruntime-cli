@@ -1,0 +1,304 @@
+package connect
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// ---------------------------------------------------------------------------------------------------------------
+// Helper process: device programs and sources in tests are this test binary, run as
+//
+//	<test binary> connect-helper <mode> [arg]
+func TestMain(m *testing.M) {
+	if len(os.Args) > 2 && os.Args[1] == "connect-helper" {
+		os.Exit(helperMain(os.Args[2], os.Args[3:]))
+	}
+	os.Exit(m.Run())
+}
+
+func helperMain(mode string, args []string) int {
+	switch mode {
+	case "echo":
+		in, _ := io.ReadAll(os.Stdin)
+		_, hasKey := os.LookupEnv(DefaultKeyEnv)
+		out, _ := json.Marshal(map[string]any{"got": json.RawMessage(in), "resource": os.Getenv(envResource), "command": os.Getenv(envCommand), "has_key": hasKey})
+		fmt.Println(string(out))
+	case "count":
+		f, err := os.OpenFile(args[0], os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			return 2
+		}
+		_, _ = f.WriteString("ran\n")
+		_ = f.Close()
+		fmt.Println(`{"counted":true}`)
+	case "fail":
+		fmt.Fprintln(os.Stderr, "starting")
+		fmt.Fprintln(os.Stderr, "boom happened")
+		return 3
+	case "jsonerr":
+		fmt.Println(`{"error":"relay_jammed"}`)
+		return 1
+	case "text":
+		fmt.Println("plain words")
+	case "sleep":
+		time.Sleep(5 * time.Second)
+	case "source":
+		// A state report, then a burst of events (the first without a key), then nothing until killed.
+		fmt.Println(`{"state":{"on":true}}`)
+		n := 60
+		if len(args) > 0 {
+			_, _ = fmt.Sscan(args[0], &n)
+		}
+		for i := 0; i < n; i++ {
+			if i == 0 {
+				fmt.Println(`{"event":"motion","payload":{"i":0}}`)
+				continue
+			}
+			fmt.Printf("{\"event\":\"motion\",\"key\":\"m-%d\",\"payload\":{\"i\":%d}}\n", i, i)
+		}
+		fmt.Println(`{"event":"undeclared"}`)
+		fmt.Println(`not json`)
+		time.Sleep(time.Hour)
+	default:
+		return 9
+	}
+	return 0
+}
+
+func helperRun(mode string, args ...string) []string {
+	exe, _ := os.Executable()
+	return append([]string{exe, "connect-helper", mode}, args...)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A fake edge server: the cloud side of the frames, enough to drive the client.
+
+type fakeAttempt struct {
+	auth, query string
+	status      int
+	at          time.Time
+}
+
+type fakeEdge struct {
+	t     *testing.T
+	srv   *httptest.Server
+	key   string
+	conns chan *fakeConn
+
+	mu       sync.Mutex
+	plan     []int
+	attempts []fakeAttempt
+}
+
+func newFakeEdge(t *testing.T, key string) *fakeEdge {
+	f := &fakeEdge{t: t, key: key, conns: make(chan *fakeConn, 8)}
+	up := websocket.Upgrader{}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		a := fakeAttempt{auth: r.Header.Get("Authorization"), query: r.URL.RawQuery, status: 101, at: time.Now()}
+		f.mu.Lock()
+		if len(f.plan) > 0 {
+			a.status, f.plan = f.plan[0], f.plan[1:]
+		}
+		if a.status == 101 && a.auth != "Bearer "+f.key {
+			a.status = http.StatusUnauthorized
+		}
+		f.attempts = append(f.attempts, a)
+		f.mu.Unlock()
+		if a.status != 101 {
+			http.Error(w, http.StatusText(a.status), a.status)
+			return
+		}
+		ws, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		c := &fakeConn{t: t, ws: ws, frames: make(chan map[string]json.RawMessage, 512), closed: make(chan struct{})}
+		go c.read()
+		f.conns <- c
+	}))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeEdge) url() string {
+	return "ws" + strings.TrimPrefix(f.srv.URL, "http") + "/v1/edge/connect"
+}
+
+func (f *fakeEdge) setPlan(p ...int) {
+	f.mu.Lock()
+	f.plan = p
+	f.mu.Unlock()
+}
+
+func (f *fakeEdge) attemptList() []fakeAttempt {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeAttempt(nil), f.attempts...)
+}
+
+func (f *fakeEdge) accept(d time.Duration) *fakeConn {
+	f.t.Helper()
+	select {
+	case c := <-f.conns:
+		return c
+	case <-time.After(d):
+		f.t.Fatalf("no connection within %s", d)
+		return nil
+	}
+}
+
+type fakeConn struct {
+	t      *testing.T
+	ws     *websocket.Conn
+	wmu    sync.Mutex
+	frames chan map[string]json.RawMessage
+	closed chan struct{}
+}
+
+func (c *fakeConn) read() {
+	defer close(c.closed)
+	for {
+		_, data, err := c.ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		var m map[string]json.RawMessage
+		if json.Unmarshal(data, &m) != nil {
+			c.t.Errorf("client sent a frame that is not a JSON object: %s", data)
+			continue
+		}
+		if len(data) > maxFrameBytes {
+			c.t.Errorf("client sent a frame of %d bytes", len(data))
+		}
+		c.frames <- m
+	}
+}
+
+func (c *fakeConn) send(v any) {
+	c.t.Helper()
+	b, _ := json.Marshal(v)
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if err := c.ws.WriteMessage(websocket.TextMessage, b); err != nil {
+		c.t.Errorf("send: %v", err)
+	}
+}
+
+// expect waits for the next frame of type typ (and, when id is set, that id), dropping pongs and other types.
+func (c *fakeConn) expect(typ, id string, d time.Duration) map[string]json.RawMessage {
+	c.t.Helper()
+	deadline := time.After(d)
+	for {
+		select {
+		case m := <-c.frames:
+			if str(m["type"]) == typ && (id == "" || str(m["id"]) == id) {
+				return m
+			}
+		case <-c.closed:
+			c.t.Fatalf("connection closed while waiting for %s %s", typ, id)
+		case <-deadline:
+			c.t.Fatalf("no %s %s within %s", typ, id, d)
+		}
+	}
+}
+
+func (c *fakeConn) welcome(accepted map[string][]string) {
+	c.send(map[string]any{"v": 1, "type": "welcome", "endpoint_id": "ep_test", "accepted": accepted, "pending": map[string]any{}})
+}
+
+func (c *fakeConn) kill() { _ = c.ws.UnderlyingConn().Close() }
+
+func str(raw json.RawMessage) string {
+	var s string
+	_ = json.Unmarshal(raw, &s)
+	return s
+}
+
+// syncBuffer is a log sink safe for concurrent writers.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// startClient runs a client against the fake edge. stop cancels it and returns Run's result; wait returns Run's
+// result once it ends by itself.
+func startClient(t *testing.T, opts Options) (stop func() error, logs *syncBuffer) {
+	stop, _, logs = startClientWait(t, opts)
+	return stop, logs
+}
+
+func startClientWait(t *testing.T, opts Options) (stop func() error, wait func(time.Duration) (error, bool), logs *syncBuffer) {
+	t.Helper()
+	logs = &syncBuffer{}
+	opts.Logger = log.New(logs, "", 0)
+	opts.Verbose = true
+	if opts.Version == "" {
+		opts.Version = "test"
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	finished := make(chan struct{})
+	var runErr error
+	go func() { runErr = Run(ctx, opts); close(finished) }()
+	wait = func(d time.Duration) (error, bool) {
+		select {
+		case <-finished:
+			return runErr, true
+		case <-time.After(d):
+			return nil, false
+		}
+	}
+	stop = func() error {
+		cancel()
+		err, ok := wait(10 * time.Second)
+		if !ok {
+			t.Errorf("Run did not return after cancel")
+		}
+		return err
+	}
+	t.Cleanup(func() {
+		_ = stop()
+		if strings.Contains(logs.String(), opts.Key) {
+			t.Errorf("the endpoint key appeared in the log")
+		}
+	})
+	return stop, wait, logs
+}
+
+func mustConfig(t *testing.T, raw string) *Config {
+	t.Helper()
+	cfg, err := ParseConfig([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func jsonString(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}

@@ -3,6 +3,7 @@ module github.com/agentruntime-io/agentruntime-cli
 go 1.25.0
 
 require (
+	github.com/gorilla/websocket v1.5.3
 	github.com/modelcontextprotocol/go-sdk v1.4.1
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/sys v0.40.0
