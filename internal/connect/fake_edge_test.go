@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -161,11 +162,12 @@ func (f *fakeEdge) accept(d time.Duration) *fakeConn {
 }
 
 type fakeConn struct {
-	t      *testing.T
-	ws     *websocket.Conn
-	wmu    sync.Mutex
-	frames chan map[string]json.RawMessage
-	closed chan struct{}
+	maxFrame atomic.Int64 // the largest frame the client may send; 0 means 64 KB
+	t        *testing.T
+	ws       *websocket.Conn
+	wmu      sync.Mutex
+	frames   chan map[string]json.RawMessage
+	closed   chan struct{}
 }
 
 func (c *fakeConn) read() {
@@ -180,7 +182,7 @@ func (c *fakeConn) read() {
 			c.t.Errorf("client sent a frame that is not a JSON object: %s", data)
 			continue
 		}
-		if len(data) > maxFrameBytes {
+		if limit := c.maxFrame.Load(); len(data) > maxFrameBytes && (limit == 0 || int64(len(data)) > limit) {
 			c.t.Errorf("client sent a frame of %d bytes", len(data))
 		}
 		c.frames <- m

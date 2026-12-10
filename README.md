@@ -630,8 +630,9 @@ agentruntime connect --config ./edge.json -v
 On connect it prints what the platform accepted; commands that are new or loosened wait for approval in the
 Console and are refused until then. It reconnects with backoff and jitter, answers each command id once
 (a repeated id gets the stored answer), refuses a command whose `ttl_ms` has passed, and stops when the key is
-revoked. Frames are limited to 64 KB, so an MCP answer larger than that is returned to the caller as a 502
-with a JSON-RPC error.
+revoked. Device frames are limited to 64 KB. MCP calls and answers may be larger when the platform allows it
+(4 MB by default; `connect` prints the limit on connect); an answer over the limit is returned to the caller
+as a 502 with a JSON-RPC error.
 
 The end-to-end test runs `connect` against the relay from `agentruntime-mcp-go` with a fake control backend.
 It is its own module, so the CLI does not depend on the relay: `cd e2e && go test ./...`.
