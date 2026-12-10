@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -21,8 +22,11 @@ const (
 	// maxFrameBytes caps every frame in both directions (Edge Phase 2 spec section 9). The relay answers a larger
 	// frame with frame_too_large and closes the socket for one over 256 KB, so nothing larger is ever sent.
 	maxFrameBytes = 64 * 1024
-	maxJSONDepth  = 32
-	readLimit     = 1 << 20 // frames above maxFrameBytes are read and ignored, not fatal
+	// maxMCPFrameBytes is the largest mcp_request or mcp_response frame this client takes; hello says so in
+	// limits.mcp_frame_bytes, and the relay's welcome answers the limit in force (64 KB when it says nothing).
+	maxMCPFrameBytes = 16 << 20
+	maxJSONDepth     = 32
+	readLimit        = 1 << 20 // frames above the limit are read and ignored, not fatal
 
 	// Timers of spec section 3.6.
 	idleTimeout      = 90 * time.Second // no frame at all: reconnect
@@ -252,6 +256,8 @@ type session struct {
 	done chan struct{}
 
 	mcpSlots chan struct{}
+	// mcpLimit is the MCP frame limit of the last welcome: maxFrameBytes until a welcome says more.
+	mcpLimit atomic.Int64
 }
 
 type sessionResult struct {
@@ -259,10 +265,13 @@ type sessionResult struct {
 	closeReason string
 }
 
-// send writes one text frame; frames over the limit are never sent.
-func (s *session) send(frame []byte) error {
-	if len(frame) > maxFrameBytes {
-		return fmt.Errorf("frame of %d bytes is over the 64 KB limit", len(frame))
+// send writes one text frame; frames over 64 KB are never sent.
+func (s *session) send(frame []byte) error { return s.sendLimited(frame, maxFrameBytes) }
+
+// sendLimited writes one text frame of at most limit bytes.
+func (s *session) sendLimited(frame []byte, limit int) error {
+	if len(frame) > limit {
+		return fmt.Errorf("frame of %d bytes is over the %d-byte limit", len(frame), limit)
 	}
 	select {
 	case <-s.done:
@@ -294,6 +303,21 @@ type helloFrame struct {
 	Type         string          `json:"type"`
 	FW           string          `json:"fw"`
 	Capabilities json.RawMessage `json:"capabilities"`
+	Limits       *frameLimits    `json:"limits,omitempty"`
+}
+
+// frameLimits is the limits object of hello (what the client takes) and welcome (what is in force).
+type frameLimits struct {
+	MCPFrameBytes int `json:"mcp_frame_bytes"`
+}
+
+// welcomeMCPLimit is the MCP frame limit a welcome puts in force: 64 KB when it names none, never above what hello
+// offered.
+func welcomeMCPLimit(l *frameLimits) int {
+	if l == nil || l.MCPFrameBytes <= maxFrameBytes {
+		return maxFrameBytes
+	}
+	return min(l.MCPFrameBytes, maxMCPFrameBytes)
 }
 
 type inbound struct {
@@ -311,10 +335,12 @@ type inbound struct {
 	Code       string              `json:"code"`
 	Message    string              `json:"message"`
 	Reason     string              `json:"reason"`
+	Limits     *frameLimits        `json:"limits"`
 }
 
 func (c *Client) runSession(ctx context.Context, ws *websocket.Conn) sessionResult {
 	s := &session{c: c, ws: ws, done: make(chan struct{}), mcpSlots: make(chan struct{}, maxConcurrentMCP)}
+	s.mcpLimit.Store(maxFrameBytes)
 	var res sessionResult
 	ws.SetReadLimit(readLimit)
 	idle := c.timer(c.opts.IdleTimeout, idleTimeout)
@@ -355,7 +381,11 @@ func (c *Client) runSession(ctx context.Context, ws *websocket.Conn) sessionResu
 	}()
 
 	_ = ws.SetReadDeadline(time.Now().Add(idle))
-	if err := s.sendJSON(helloFrame{V: protocolVersion, Type: "hello", FW: "agentruntime-cli/" + c.opts.Version, Capabilities: c.caps}); err != nil {
+	hello := helloFrame{V: protocolVersion, Type: "hello", FW: "agentruntime-cli/" + c.opts.Version, Capabilities: c.caps}
+	if len(c.mcp) > 0 {
+		hello.Limits = &frameLimits{MCPFrameBytes: maxMCPFrameBytes}
+	}
+	if err := s.sendJSON(hello); err != nil {
 		c.log.Printf("connect: sending hello failed: %v", err)
 		return res
 	}
@@ -373,8 +403,8 @@ func (c *Client) runSession(ctx context.Context, ws *websocket.Conn) sessionResu
 		if mt != websocket.TextMessage {
 			continue
 		}
-		if len(data) > maxFrameBytes {
-			c.log.Printf("connect: ignored a frame of %d bytes (over 64 KB)", len(data))
+		if len(data) > maxFrameBytes && (len(data) > int(s.mcpLimit.Load()) || !isMCPRequestFrame(data)) {
+			c.log.Printf("connect: ignored a frame of %d bytes (over the limit)", len(data))
 			continue
 		}
 		if checkJSONDepth(data, maxJSONDepth) != nil {
@@ -394,6 +424,12 @@ func (c *Client) runSession(ctx context.Context, ws *websocket.Conn) sessionResu
 		case "welcome":
 			first := !res.welcomed
 			res.welcomed = true
+			if limit := welcomeMCPLimit(f.Limits); int64(limit) != s.mcpLimit.Load() {
+				// Only this read loop changes the socket's read limit.
+				s.mcpLimit.Store(int64(limit))
+				ws.SetReadLimit(max(int64(readLimit), int64(limit)+maxFrameBytes))
+				c.log.Printf("connect: MCP frames up to %d bytes", limit)
+			}
 			c.setReady(s, f.Accepted, f.EndpointID)
 			c.logWelcome(f, first)
 			if first {
@@ -533,17 +569,18 @@ func (c *Client) onMCPRequest(ctx context.Context, s *session, f inbound) {
 	if f.ID == "" {
 		return
 	}
+	limit := int(s.mcpLimit.Load())
 	reply := func(status int, body []byte) {
 		frame, err := json.Marshal(mcpResponseFrame{V: protocolVersion, Type: "mcp_response", ID: f.ID, Status: status, Body: body})
-		if err == nil && len(frame) > maxFrameBytes {
-			c.log.Printf("connect: MCP %s: the local answer is %d bytes; an edge frame carries at most 64 KB, so the caller gets 502", f.Resource, len(body))
+		if err == nil && len(frame) > limit {
+			c.log.Printf("connect: MCP %s: the local answer is %d bytes; an edge frame carries at most %d here, so the caller gets 502", f.Resource, len(body), limit)
 			frame, err = json.Marshal(mcpResponseFrame{V: protocolVersion, Type: "mcp_response", ID: f.ID, Status: http.StatusBadGateway,
-				Body: jsonRPCError(requestID(f.Body), -32603, fmt.Sprintf("the local MCP server's answer is %d bytes; an edge frame carries at most 64 KB", len(body)))})
+				Body: jsonRPCError(requestID(f.Body), -32603, fmt.Sprintf("the local MCP server's answer is %d bytes; an edge frame carries at most %d bytes on this connection", len(body), limit))})
 		}
 		if err != nil {
 			return
 		}
-		if err := s.send(frame); err != nil {
+		if err := s.sendLimited(frame, limit); err != nil {
 			c.log.Printf("connect: MCP %s: answer not delivered: %v", f.Resource, err)
 		}
 	}
@@ -568,6 +605,14 @@ func (c *Client) onMCPRequest(ctx context.Context, s *session, f inbound) {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Helpers.
+
+// isMCPRequestFrame reports whether a frame is an mcp_request: the only frame that may be over 64 KB.
+func isMCPRequestFrame(data []byte) bool {
+	var head struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(data, &head) == nil && head.Type == "mcp_request"
+}
 
 func shortErr(err error) string {
 	var ce *websocket.CloseError

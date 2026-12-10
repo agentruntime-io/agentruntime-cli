@@ -18,9 +18,9 @@ import (
 )
 
 const (
-	// maxLocalAnswerBytes bounds what is read from a local server. Anything over maxFrameBytes cannot be sent back
-	// anyway; reading a little more lets the log say how large the answer was.
-	maxLocalAnswerBytes = 8 << 20
+	// maxLocalAnswerBytes bounds what is read from a local server. Anything over the connection's MCP frame limit
+	// cannot be sent back anyway; reading a little more lets the log say how large the answer was.
+	maxLocalAnswerBytes = maxMCPFrameBytes + 1<<20
 	clientProtocolVer   = "2025-06-18"
 )
 

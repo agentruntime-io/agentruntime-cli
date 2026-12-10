@@ -1,5 +1,5 @@
-github.com/agentruntime-io/agentruntime-mcp-go v0.4.1-0.20261210130711-310f77eae6e5 h1:LPHRMnLlW1Z+UPsB1QchMGlgck4yMLzY7PAsJ/iKFVc=
-github.com/agentruntime-io/agentruntime-mcp-go v0.4.1-0.20261210130711-310f77eae6e5/go.mod h1:j2FdK1sjHBqliQ7g8w//Gk/VSaAYsKvOtuZsJatfPQE=
+github.com/agentruntime-io/agentruntime-mcp-go v0.5.1-0.20261210180015-6b13dcdbb2f8 h1:TcF4VT4+jdFIZ+nlUIuUjGp6uB+ui/iAM2/XKPwRYS4=
+github.com/agentruntime-io/agentruntime-mcp-go v0.5.1-0.20261210180015-6b13dcdbb2f8/go.mod h1:j2FdK1sjHBqliQ7g8w//Gk/VSaAYsKvOtuZsJatfPQE=
 github.com/golang-jwt/jwt/v5 v5.3.1 h1:kYf81DTWFe7t+1VvL7eS+jKFVWaUnK9cB1qbwn63YCY=
 github.com/golang-jwt/jwt/v5 v5.3.1/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=

@@ -93,8 +93,15 @@ func (f *fakeLocalMCP) serve(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"called with %s"}]}}`, req.ID, strings.ReplaceAll(string(req.Params), `"`, `'`))
 	case "big":
+		n := 70 * 1024
+		var p struct {
+			N int `json:"n"`
+		}
+		if json.Unmarshal(req.Params, &p) == nil && p.N > 0 {
+			n = p.N
+		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"blob":%q}}`, req.ID, strings.Repeat("x", 70*1024))
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"blob":%q}}`, req.ID, strings.Repeat("x", n))
 	default:
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no such method"}}`, req.ID)
@@ -147,7 +154,7 @@ func TestMCPRequestsReachTheLocalServerWithoutThePlatformsHeaders(t *testing.T) 
 		t.Fatalf("%d initialize calls; want the platform's plus one handshake", n)
 	}
 	status, body = call("r5", "files", `{"jsonrpc":"2.0","id":4,"method":"big"}`)
-	if status != 502 || !strings.Contains(body, "64 KB") || !strings.Contains(body, `"id":4`) {
+	if status != 502 || !strings.Contains(body, "65536 bytes") || !strings.Contains(body, `"id":4`) {
 		t.Fatalf("an answer over the frame limit: %d %s", status, body)
 	}
 	if status, _ = call("r6", "other", `{"jsonrpc":"2.0","id":5,"method":"tools/list"}`); status != 404 {
@@ -234,5 +241,62 @@ func TestReadSSEAnswer(t *testing.T) {
 	}
 	if _, err = readSSEAnswer(strings.NewReader("data: {\"jsonrpc\":\"2.0\",\"method\":\"n\"}\n\n"), []byte(`{"jsonrpc":"2.0","id":1,"method":"x"}`)); err == nil {
 		t.Fatal("a stream without the answer is an error")
+	}
+}
+
+func TestMCPFrameLimitFromWelcome(t *testing.T) {
+	local := newFakeLocalMCP(t)
+	edge := newFakeEdge(t, testKey)
+	cfg := mustConfig(t, `{"url":`+jsonString(edge.url())+`,"mcp_servers":[{"key":"files","url":`+jsonString(local.srv.URL+"/mcp")+`}]}`)
+	_, logs := startClient(t, Options{Config: cfg, Key: testKey})
+	c := edge.accept(5 * time.Second)
+	hello := c.expect("hello", "", 5*time.Second)
+	if string(hello["limits"]) != `{"mcp_frame_bytes":16777216}` {
+		t.Fatalf("hello must offer the client's MCP frame limit: %s", hello["limits"])
+	}
+	c.maxFrame.Store(256 * 1024)
+	c.send(map[string]any{"v": 1, "type": "welcome", "endpoint_id": "ep_test", "accepted": map[string][]string{"files": {}},
+		"pending": map[string]any{}, "limits": map[string]any{"mcp_frame_bytes": 256 * 1024}})
+
+	call := func(id, body string) (int, string) {
+		t.Helper()
+		c.send(map[string]any{"v": 1, "type": "mcp_request", "id": id, "resource": "files", "body": json.RawMessage(body)})
+		m := c.expect("mcp_response", id, 10*time.Second)
+		var status int
+		_ = json.Unmarshal(m["status"], &status)
+		return status, string(m["body"])
+	}
+	call("r0", `{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}`)
+	// A 70 KB answer now fits, and so does a 100 KB request (with a 100 KB answer).
+	if status, body := call("r1", `{"jsonrpc":"2.0","id":1,"method":"big"}`); status != 200 || len(body) < 70*1024 {
+		t.Fatalf("70 KB answer under a 256 KB limit: %d, %d bytes", status, len(body))
+	}
+	pad := strings.Repeat("a", 100*1024)
+	if status, body := call("r2", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"pad":"`+pad+`"}}`); status != 200 || !strings.Contains(body, pad) {
+		t.Fatalf("100 KB request: %d, %d bytes", status, len(body))
+	}
+	// An answer over the limit: 502 naming it.
+	if status, body := call("r3", `{"jsonrpc":"2.0","id":3,"method":"big","params":{"n":300000}}`); status != 502 || !strings.Contains(body, "262144") {
+		t.Fatalf("answer over the limit: %d %.200s", status, body)
+	}
+	// A request over the limit is not read as an MCP call: the client ignores it and stays connected.
+	c.send(map[string]any{"v": 1, "type": "mcp_request", "id": "r4", "resource": "files", "body": json.RawMessage(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"pad":"` + strings.Repeat("c", 300*1024) + `"}}`)})
+	c.send(map[string]any{"v": 1, "type": "ping", "id": "p-after"})
+	c.expect("pong", "p-after", 5*time.Second)
+	if !strings.Contains(logs.String(), "MCP frames up to 262144 bytes") {
+		t.Errorf("log:\n%s", logs.String())
+	}
+}
+
+func TestHelloOffersNoMCPLimitWithoutMCPServers(t *testing.T) {
+	edge := newFakeEdge(t, testKey)
+	cfg := mustConfig(t, `{"url":`+jsonString(edge.url())+`,"devices":[{"key":"pi","commands":{"x":{"run":["x"]}}}]}`)
+	startClient(t, Options{Config: cfg, Key: testKey})
+	c := edge.accept(5 * time.Second)
+	if hello := c.expect("hello", "", 5*time.Second); hello["limits"] != nil {
+		t.Fatalf("a device-only client keeps 64 KB frames and offers no limits: %s", hello["limits"])
+	}
+	if welcomeMCPLimit(&frameLimits{MCPFrameBytes: 1 << 30}) != maxMCPFrameBytes || welcomeMCPLimit(nil) != maxFrameBytes {
+		t.Fatal("welcomeMCPLimit clamps")
 	}
 }

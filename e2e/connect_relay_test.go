@@ -317,3 +317,84 @@ func TestConnectThroughTheRelay(t *testing.T) {
 		t.Fatal("connect did not stop after revoke")
 	}
 }
+
+// A tools/list the size of AgentRuntime's own Platform MCP (159 tools, about 177 KB) goes through the relay once
+// both sides agree on a larger MCP frame limit; a device-only frame limit stays 64 KB.
+func TestLargeToolsListThroughTheRelay(t *testing.T) {
+	control := &fakeControl{}
+	srv := relay.NewServer(relay.ServerConfig{AuthToken: relayToken, EdgeBackend: control})
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+	router := httptest.NewServer(mux)
+	defer router.Close()
+
+	server := mcp.NewServer(&mcp.Implementation{Name: "big-local", Version: "1.0.0"}, nil)
+	desc := strings.Repeat("A realistic tool description with arguments, examples and caveats. ", 15)
+	for i := 0; i < 160; i++ {
+		mcp.AddTool(server, &mcp.Tool{Name: fmt.Sprintf("tool_%03d", i), Description: desc}, func(_ context.Context, _ *mcp.CallToolRequest, _ struct {
+			Text string `json:"text"`
+		}) (*mcp.CallToolResult, struct{}, error) {
+			return nil, struct{}{}, nil
+		})
+	}
+	local := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	defer local.Close()
+
+	cfgJSON, _ := json.Marshal(map[string]any{
+		"url":         "ws" + strings.TrimPrefix(router.URL, "http") + relay.EdgeConnectPath,
+		"mcp_servers": []map[string]any{{"key": "desk", "url": local.URL + "/mcp"}},
+	})
+	cfg, err := connect.ParseConfig(cfgJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &logSink{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- connect.Run(ctx, connect.Options{Config: cfg, Key: edgeKey, Version: "e2e", Logger: log.New(logs, "", 0)})
+	}()
+	defer func() {
+		cancel()
+		<-done
+		if t.Failed() {
+			t.Logf("connect log:\n%s", logs.String())
+		}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for !srv.EdgeConnected(endpointID) {
+		if time.Now().After(deadline) {
+			t.Fatal("the endpoint did not connect")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// The raw answer size, as the platform sees it.
+	post := func(body string) (int, []byte) {
+		req, _ := http.NewRequest(http.MethodPost, router.URL+relay.MCPInstancePrefix+"res_desk", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+relayToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, b
+	}
+	post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"p","version":"1"}}}`)
+	post(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	code, body := post(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	var list struct {
+		Result struct {
+			Tools []json.RawMessage `json:"tools"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal(body, &list)
+	if code != 200 || len(list.Result.Tools) != 160 || len(body) < 150*1024 {
+		t.Fatalf("tools/list through the relay: %d, %d tools, %d bytes", code, len(list.Result.Tools), len(body))
+	}
+	if !strings.Contains(logs.String(), "MCP frames up to 4194304 bytes") {
+		t.Fatalf("the default 4 MB limit was not agreed:\n%s", logs.String())
+	}
+	t.Logf("tools/list of %d tools, %d bytes, through the relay in one frame", len(list.Result.Tools), len(body))
+}

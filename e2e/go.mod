@@ -6,7 +6,7 @@ replace github.com/agentruntime-io/agentruntime-cli => ../
 
 require (
 	github.com/agentruntime-io/agentruntime-cli v0.0.0
-	github.com/agentruntime-io/agentruntime-mcp-go v0.4.1-0.20261210130711-310f77eae6e5
+	github.com/agentruntime-io/agentruntime-mcp-go v0.5.1-0.20261210180015-6b13dcdbb2f8
 	github.com/modelcontextprotocol/go-sdk v1.4.1
 )
 
