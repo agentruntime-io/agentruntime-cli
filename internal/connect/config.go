@@ -62,7 +62,8 @@ type Config struct {
 	MCPServers []MCPServer `json:"mcp_servers,omitempty"`
 	Devices    []Device    `json:"devices,omitempty"`
 
-	dir string // the config file's directory: relative key_file and command dirs resolve against it
+	dir  string // the config file's directory: relative key_file and command dirs resolve against it
+	path string // the config file itself (a key in it is rewritten on rotation)
 }
 
 // Provisioning names the provisioning key (arp_…, one key for a batch of machines) and this machine's hardware id.
@@ -182,6 +183,7 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if abs, err := filepath.Abs(path); err == nil {
 		cfg.dir = filepath.Dir(abs)
+		cfg.path = abs
 	}
 	return cfg, nil
 }
@@ -440,7 +442,10 @@ func (c *Config) ResolveKey(getenv func(string) string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("key_file: %w", err)
 		}
-		k = strings.TrimSpace(string(b))
+		// During a key rotation the file holds the new key on its first line and the old one on the next (rekey.go).
+		if keys := parseKeyLines(b); len(keys) > 0 {
+			k = keys[0]
+		}
 	default:
 		k = strings.TrimSpace(getenv(c.keyEnv()))
 		if k == "" {

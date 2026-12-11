@@ -112,6 +112,17 @@ type fakeEdge struct {
 	mu       sync.Mutex
 	plan     []int
 	attempts []fakeAttempt
+	allowed  map[string]bool // when set, the keys accepted instead of key (key rotation tests)
+}
+
+// allow makes the fake accept exactly these keys.
+func (f *fakeEdge) allow(keys ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.allowed = map[string]bool{}
+	for _, k := range keys {
+		f.allowed[k] = true
+	}
 }
 
 func newFakeEdge(t *testing.T, key string) *fakeEdge {
@@ -123,7 +134,11 @@ func newFakeEdge(t *testing.T, key string) *fakeEdge {
 		if len(f.plan) > 0 {
 			a.status, f.plan = f.plan[0], f.plan[1:]
 		}
-		if a.status == 101 && a.auth != "Bearer "+f.key {
+		ok := a.auth == "Bearer "+f.key
+		if f.allowed != nil {
+			ok = f.allowed[strings.TrimPrefix(a.auth, "Bearer ")]
+		}
+		if a.status == 101 && !ok {
 			a.status = http.StatusUnauthorized
 		}
 		f.attempts = append(f.attempts, a)
