@@ -1005,6 +1005,15 @@ func (c *Client) recheckOutcome(it recheckItem) outcomeFrame {
 	}
 	if c.jr != nil {
 		if e, ok := c.jr.lookup(it.ID); ok {
+			if e.St == jExecuting {
+				// Finished in this run with its outcome unwritten: the answer held in memory, recorded: false.
+				for _, k := range sortedKeys(c.devices) {
+					if a, ok := c.devices[k].unrecorded(it.ID); ok {
+						o.Status, o.Result, o.Error, o.Recorded = a.Status, a.Result, a.Error, a.Recorded
+						return o
+					}
+				}
+			}
 			return journalOutcome(o, e)
 		}
 	}

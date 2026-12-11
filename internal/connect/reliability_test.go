@@ -81,6 +81,15 @@ func TestJournalTrackedCommandsAcrossRestarts(t *testing.T) {
 	if m := c.expectAnswer("p2", 10*time.Second); str(m["status"]) != "done" || string(m["recorded"]) != "false" {
 		t.Fatalf("ack with a failed outcome write %v", m)
 	}
+	// A duplicate, and a recheck, get the answer held in memory, recorded: false: not "still executing" (spec 4.4).
+	c.send(cmdFrame("p2", 2, 1, "pulse", true))
+	if m := c.expectAnswer("p2", 5*time.Second); str(m["type"]) != "ack" || str(m["status"]) != "done" || string(m["replayed"]) != "true" || string(m["recorded"]) != "false" {
+		t.Fatalf("duplicate of a command whose outcome was not written: %v", m)
+	}
+	c.send(map[string]any{"v": 2, "type": "recheck", "items": []map[string]any{{"id": "p2", "seq": 2, "generation": 1, "boot": 1, "tracking": "journal"}}, "more": false})
+	if m := c.expectAnswer("p2", 5*time.Second); str(m["type"]) != "outcome" || str(m["status"]) != "done" || string(m["recorded"]) != "false" {
+		t.Fatalf("recheck of a command whose outcome was not written: %v", m)
+	}
 	w.set(nil)
 	if h := c.expect("health", "", 15*time.Second); !strings.Contains(string(h["storage"]), `"storage_failed"`) {
 		t.Fatalf("health %s", h["storage"])
