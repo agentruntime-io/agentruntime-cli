@@ -68,6 +68,13 @@ and this machine's hardware id (provisioning.hardware_id, default a hash of
 
   {"key_file": "edge.key", "provisioning": {}, "devices": [...]}
 
+Reliability (Edge protocol v2): journal.json (the command journal: a repeated command
+never runs twice, even after a restart) and outbox.json (events declared
+"durability": "persistent" wait there until the platform acknowledges them) are kept in
+state_dir, by default the key_file's directory or the config file's. "outcomes": true on
+the source writes each event's outcome (persisted, buffered_volatile, rejected_capacity,
+...) as a JSON line to the source program's stdin.
+
 Only what the platform accepts (shown on connect) is usable; new or loosened commands
 wait for approval in the Console. Reconnects with backoff; stops when the key is revoked.`,
 		Example: `  agentruntime connect --check                 # check the config, print the capability document

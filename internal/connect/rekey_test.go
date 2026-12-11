@@ -66,14 +66,14 @@ func TestRekeyWithKeyFile(t *testing.T) {
 
 	c := edge.accept(5 * time.Second)
 	h := c.expect("hello", "", 5*time.Second)
-	if !strings.Contains(string(h["device"]), `"features":["rekey"]`) || !strings.Contains(string(h["device"]), `"lib":"agentruntime-cli/test"`) {
+	if !strings.Contains(string(h["device"]), `"features":["rekey","journal","outbox"]`) || !strings.Contains(string(h["device"]), `"lib":"agentruntime-cli/test"`) {
 		t.Fatalf("hello device: %s", h["device"])
 	}
 	c.welcome(map[string][]string{"files": {}})
 	// Not a key of this endpoint, or no id: ignored.
-	c.send(map[string]any{"v": 1, "type": "rekey", "id": "rk_bad", "key": "are_ep_other_0123456789abcdef"})
-	c.send(map[string]any{"v": 1, "type": "rekey", "key": rotatedKey})
-	c.send(map[string]any{"v": 1, "type": "rekey", "id": "rk_1", "key": rotatedKey})
+	c.send(map[string]any{"v": 2, "type": "rekey", "id": "rk_bad", "key": "are_ep_other_0123456789abcdef"})
+	c.send(map[string]any{"v": 2, "type": "rekey", "key": rotatedKey})
+	c.send(map[string]any{"v": 2, "type": "rekey", "id": "rk_1", "key": rotatedKey})
 	ack := c.expect("rekey_ack", "rk_1", 5*time.Second)
 	if strings.Contains(string(ack["key"]), "are_") {
 		t.Fatal("the ack carries the key")
@@ -84,7 +84,7 @@ func TestRekeyWithKeyFile(t *testing.T) {
 	// The relay closes with reason rekey; the platform now takes only the new key.
 	edge.allow(rotatedKey)
 	before := backoffs()
-	c.send(map[string]any{"v": 1, "type": "close", "reason": "rekey"})
+	c.send(map[string]any{"v": 2, "type": "close", "reason": "rekey"})
 	c = edge.accept(5 * time.Second)
 	c.expect("hello", "", 5*time.Second)
 	if backoffs() != before {
@@ -141,7 +141,7 @@ func TestRekeyRewritesTheConfigFileKey(t *testing.T) {
 	c := edge.accept(5 * time.Second)
 	c.expect("hello", "", 5*time.Second)
 	c.welcome(map[string][]string{"files": {}})
-	c.send(map[string]any{"v": 1, "type": "rekey", "id": "rk_1", "key": rotatedKey})
+	c.send(map[string]any{"v": 2, "type": "rekey", "id": "rk_1", "key": rotatedKey})
 	c.expect("rekey_ack", "rk_1", 5*time.Second)
 	after, _ := os.ReadFile(path)
 	if string(after) != strings.Replace(string(before), testKey, rotatedKey, 1) {
@@ -165,8 +165,8 @@ func TestNoRekeyWithKeyFromEnvironment(t *testing.T) {
 		t.Fatalf("hello device: %s", h["device"])
 	}
 	c.welcome(map[string][]string{"files": {}})
-	c.send(map[string]any{"v": 1, "type": "rekey", "id": "rk_1", "key": rotatedKey})
-	c.send(map[string]any{"v": 1, "type": "ping", "id": "p1"})
+	c.send(map[string]any{"v": 2, "type": "rekey", "id": "rk_1", "key": rotatedKey})
+	c.send(map[string]any{"v": 2, "type": "ping", "id": "p1"})
 	deadline := time.After(5 * time.Second)
 	for {
 		select {

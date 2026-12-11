@@ -45,19 +45,19 @@ func TestHelloWelcomePingAndCommands(t *testing.T) {
 	}
 	c.welcome(map[string][]string{"pi": {"count", "fail", "jsonerr", "set_led", "slow", "text"}})
 
-	c.send(map[string]any{"v": 1, "type": "ping", "id": "p1"})
+	c.send(map[string]any{"v": 2, "type": "ping", "id": "p1"})
 	if p := c.expect("pong", "p1", 5*time.Second); str(p["id"]) != "p1" {
 		t.Fatal("pong must echo the ping id")
 	}
 
 	command := func(id, name string, args any, ttl any) map[string]json.RawMessage {
 		t.Helper()
-		f := map[string]any{"v": 1, "type": "command", "id": id, "resource": "pi", "command": name, "args": args}
+		f := map[string]any{"v": 2, "type": "command", "id": id, "epoch": 1, "resource": "pi", "command": name, "args": args}
 		if ttl != nil {
 			f["ttl_ms"] = ttl
 		}
 		c.send(f)
-		return c.expect("ack", id, 10*time.Second)
+		return c.expectAnswer(id, 10*time.Second)
 	}
 
 	ack := command("c1", "set_led", map[string]any{"on": true}, 10000)
@@ -89,6 +89,14 @@ func TestHelloWelcomePingAndCommands(t *testing.T) {
 	if b, _ := os.ReadFile(countFile); strings.Count(string(b), "ran") != 1 {
 		t.Fatalf("the program ran %d times for one id", strings.Count(string(b), "ran"))
 	}
+	if string(again["replayed"]) != "true" || string(first["replayed"]) == "true" {
+		t.Fatalf("a repeated id is answered replayed: %v / %v", first, again)
+	}
+	delete(first, "replayed")
+	delete(again, "replayed")
+	if jsonString(first) != jsonString(again) {
+		t.Fatalf("repeated id answered differently: %v vs %v", first, again)
+	}
 
 	cases := []struct {
 		id, name string
@@ -96,7 +104,6 @@ func TestHelloWelcomePingAndCommands(t *testing.T) {
 		ttl      any
 		wantErr  string
 	}{
-		{"c3", "set_led", map[string]any{}, 0, "expired"},
 		{"c4", "nope", nil, nil, "unknown_command"},
 		{"c5", "pending_cmd", nil, nil, "not_accepted"},
 		{"c6", "set_led", []int{1}, nil, "invalid_args"},
@@ -113,17 +120,25 @@ func TestHelloWelcomePingAndCommands(t *testing.T) {
 	if ack := command("c10", "text", nil, nil); string(ack["result"]) != `{"output":"plain words"}` {
 		t.Errorf("text output is wrapped: %s", ack["result"])
 	}
-	c.send(map[string]any{"v": 1, "type": "command", "id": "c11", "resource": "garage", "command": "open"})
+	// Refusals before anything runs are error frames naming the command (v2): expired, and another session's epoch.
+	if e := command("c3", "set_led", map[string]any{}, 0); str(e["type"]) != "error" || str(e["code"]) != "expired" {
+		t.Errorf("ttl 0: %v", e)
+	}
+	c.send(map[string]any{"v": 2, "type": "command", "id": "c12", "epoch": 7, "resource": "pi", "command": "count"})
+	if e := c.expectAnswer("c12", 5*time.Second); str(e["type"]) != "error" || str(e["code"]) != "stale_session" {
+		t.Errorf("command of another epoch: %v", e)
+	}
+	c.send(map[string]any{"v": 2, "type": "command", "id": "c11", "epoch": 1, "resource": "garage", "command": "open"})
 	if ack := c.expect("ack", "c11", 5*time.Second); str(ack["error"]) != "unknown_resource" {
 		t.Errorf("unknown resource: %v", ack)
 	}
 	// Unknown frame types are ignored; the connection stays.
-	c.send(map[string]any{"v": 1, "type": "future_frame"})
-	c.send(map[string]any{"v": 1, "type": "ping", "id": "p2"})
+	c.send(map[string]any{"v": 2, "type": "future_frame"})
+	c.send(map[string]any{"v": 2, "type": "ping", "id": "p2"})
 	c.expect("pong", "p2", 5*time.Second)
 
 	// close revoked: Run ends with ErrRevoked and does not come back.
-	c.send(map[string]any{"v": 1, "type": "close", "reason": "revoked"})
+	c.send(map[string]any{"v": 2, "type": "close", "reason": "revoked"})
 	err, ended := wait(10 * time.Second)
 	if !ended {
 		t.Fatal("Run did not end after revoked")
@@ -162,7 +177,7 @@ func TestReconnectBackoffAndCloseReasons(t *testing.T) {
 	c := edge.accept(5 * time.Second)
 	c.expect("hello", "", 5*time.Second)
 	c.welcome(map[string][]string{"files": {}})
-	c.send(map[string]any{"v": 1, "type": "close", "reason": "replaced"})
+	c.send(map[string]any{"v": 2, "type": "close", "reason": "replaced"})
 	// The next session gets no welcome: the client gives up after the welcome timeout.
 	c = edge.accept(5 * time.Second)
 	c.expect("hello", "", 5*time.Second)
@@ -187,7 +202,7 @@ func TestReconnectBackoffAndCloseReasons(t *testing.T) {
 	if len(got) < len(want) || jsonString(got[:len(want)]) != jsonString(want) {
 		t.Fatalf("backoff failures %v, want %v\n%s", got, want, logs.String())
 	}
-	for _, s := range []string{"refused the endpoint key (401)", "cannot check the key now (503)", "no welcome within", "closing the connection: replaced"} {
+	for _, s := range []string{"refused the endpoint key (401)", "cannot take the connection now (503)", "no welcome within", "closing the connection: replaced"} {
 		if !strings.Contains(logs.String(), s) {
 			t.Errorf("log lacks %q:\n%s", s, logs.String())
 		}
@@ -203,31 +218,45 @@ func TestSourceEventsAndStateWithinTheLimits(t *testing.T) {
 	stop, logs := startClient(t, Options{Config: cfg, Key: testKey})
 	c := edge.accept(5 * time.Second)
 	c.expect("hello", "", 5*time.Second)
-	time.Sleep(500 * time.Millisecond) // the source runs before welcome: its events wait
+	time.Sleep(500 * time.Millisecond) // the source runs before welcome: its events wait, and go as replays
 	c.welcome(map[string][]string{"pi": {}})
 
 	start := time.Now()
 	var times []time.Time
-	keys := map[string]bool{}
+	ids := map[string]bool{}
 	gotState := false
-	deadline := time.After(5 * time.Second)
+	var omu sync.Mutex
+	outstanding, maxOutstanding := map[string]bool{}, 0
+	deadline := time.After(10 * time.Second)
 	for len(times) < 70 || !gotState {
 		select {
 		case m := <-c.frames:
 			switch str(m["type"]) {
 			case "event":
-				if str(m["resource"]) != "pi" || str(m["event"]) != "motion" {
+				if str(m["resource"]) != "pi" || str(m["event"]) != "motion" || string(m["replay"]) != "true" {
 					t.Fatalf("event %v", m)
 				}
-				k := str(m["key"])
-				if k == "" || keys[k] {
-					t.Fatalf("event key %q empty or repeated", k)
+				id := str(m["id"])
+				if !strings.HasPrefix(id, "0.") || ids[id] {
+					t.Fatalf("event id %q not a generation-0 record id, or repeated", id)
 				}
-				keys[k] = true
+				ids[id] = true
 				times = append(times, time.Now())
+				omu.Lock()
+				outstanding[id] = true
+				maxOutstanding = max(maxOutstanding, len(outstanding))
+				omu.Unlock()
+				// The platform acknowledges each record after a short while.
+				go func(id string) {
+					time.Sleep(20 * time.Millisecond)
+					c.trySend(map[string]any{"v": 2, "type": "event_ack", "ids": []string{id}})
+					omu.Lock()
+					delete(outstanding, id)
+					omu.Unlock()
+				}(id)
 			case "state":
-				if string(m["state"]) != `{"on":true}` {
-					t.Fatalf("state %s", m["state"])
+				if string(m["state"]) != `{"on":true}` || string(m["sseq"]) != "1" {
+					t.Fatalf("state %v", m)
 				}
 				gotState = true
 			}
@@ -235,30 +264,26 @@ func TestSourceEventsAndStateWithinTheLimits(t *testing.T) {
 			t.Fatalf("got %d events, state %v\n%s", len(times), gotState, logs.String())
 		}
 	}
-	// A burst of 50 at once, then no faster than 10 a second.
-	burst := 0
-	for _, at := range times {
-		if at.Sub(start) < 500*time.Millisecond {
-			burst++
-		}
-	}
-	if burst < 50 || burst > 55 {
-		t.Fatalf("%d events in the first half second; want the burst of 50", burst)
-	}
+	// Replays: a burst of 50, then no faster than 20 a second; never more than the window of 8 unacked.
 	for i := 50; i < len(times); i++ {
-		if min := time.Duration(float64(i-50+1)/10.0*float64(time.Second)) - 150*time.Millisecond; times[i].Sub(start) < min {
-			t.Fatalf("event %d after %s: faster than 10 per second", i, times[i].Sub(start))
+		if min := time.Duration(float64(i-50+1)/20.0*float64(time.Second)) - 150*time.Millisecond; times[i].Sub(start) < min {
+			t.Fatalf("event %d after %s: faster than 20 per second", i, times[i].Sub(start))
 		}
 	}
 	if !strings.Contains(logs.String(), `ignored event "undeclared"`) || !strings.Contains(logs.String(), "not a JSON object") {
 		t.Errorf("source log:\n%s", logs.String())
 	}
+	omu.Lock()
+	if maxOutstanding > 8 {
+		t.Errorf("%d records unacknowledged at once; the window is 8", maxOutstanding)
+	}
+	omu.Unlock()
 
 	// After a reconnect the last state is sent again.
 	c.kill()
 	c = edge.accept(10 * time.Second)
 	c.expect("hello", "", 5*time.Second)
-	c.welcome(map[string][]string{"pi": {}})
+	c.welcomeEpoch(map[string][]string{"pi": {}}, 2, 1)
 	if m := c.expect("state", "", 5*time.Second); string(m["state"]) != `{"on":true}` {
 		t.Fatalf("state after reconnect %s", m["state"])
 	}

@@ -124,7 +124,7 @@ func TestMCPRequestsReachTheLocalServerWithoutThePlatformsHeaders(t *testing.T) 
 		t.Helper()
 		// The extra headers field is what the relay's self-hosted path sends; an edge frame has none, and even if
 		// one came, it must never reach the local server.
-		c.send(map[string]any{"v": 1, "type": "mcp_request", "id": id, "resource": resource, "body": json.RawMessage(body),
+		c.send(map[string]any{"v": 2, "type": "mcp_request", "id": id, "resource": resource, "body": json.RawMessage(body),
 			"headers": map[string]string{"authorization": "Bearer platform-run-token"}})
 		m := c.expect("mcp_response", id, 10*time.Second)
 		var status int
@@ -255,12 +255,12 @@ func TestMCPFrameLimitFromWelcome(t *testing.T) {
 		t.Fatalf("hello must offer the client's MCP frame limit: %s", hello["limits"])
 	}
 	c.maxFrame.Store(256 * 1024)
-	c.send(map[string]any{"v": 1, "type": "welcome", "endpoint_id": "ep_test", "accepted": map[string][]string{"files": {}},
+	c.send(map[string]any{"v": 2, "type": "welcome", "endpoint_id": "ep_test", "epoch": 1, "generation": 1, "accepted": map[string][]string{"files": {}},
 		"pending": map[string]any{}, "limits": map[string]any{"mcp_frame_bytes": 256 * 1024}})
 
 	call := func(id, body string) (int, string) {
 		t.Helper()
-		c.send(map[string]any{"v": 1, "type": "mcp_request", "id": id, "resource": "files", "body": json.RawMessage(body)})
+		c.send(map[string]any{"v": 2, "type": "mcp_request", "id": id, "resource": "files", "body": json.RawMessage(body)})
 		m := c.expect("mcp_response", id, 10*time.Second)
 		var status int
 		_ = json.Unmarshal(m["status"], &status)
@@ -280,8 +280,8 @@ func TestMCPFrameLimitFromWelcome(t *testing.T) {
 		t.Fatalf("answer over the limit: %d %.200s", status, body)
 	}
 	// A request over the limit is not read as an MCP call: the client ignores it and stays connected.
-	c.send(map[string]any{"v": 1, "type": "mcp_request", "id": "r4", "resource": "files", "body": json.RawMessage(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"pad":"` + strings.Repeat("c", 300*1024) + `"}}`)})
-	c.send(map[string]any{"v": 1, "type": "ping", "id": "p-after"})
+	c.send(map[string]any{"v": 2, "type": "mcp_request", "id": "r4", "resource": "files", "body": json.RawMessage(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"pad":"` + strings.Repeat("c", 300*1024) + `"}}`)})
+	c.send(map[string]any{"v": 2, "type": "ping", "id": "p-after"})
 	c.expect("pong", "p-after", 5*time.Second)
 	if !strings.Contains(logs.String(), "MCP frames up to 262144 bytes") {
 		t.Errorf("log:\n%s", logs.String())

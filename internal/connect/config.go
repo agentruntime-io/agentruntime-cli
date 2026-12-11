@@ -1,7 +1,7 @@
 // Package connect implements `agentruntime connect`: one AgentRuntime Edge connection for a computer, so local MCP
 // servers and local programs can be used by workflows with no tunnel.
 //
-// It speaks version 1 of the Edge frames on wss://router.agentruntime.io/v1/edge/connect with the endpoint's own key
+// It speaks version 2 of the Edge frames on wss://router.agentruntime.io/v1/edge/connect with the endpoint's own key
 // (Authorization: Bearer are_…). Local MCP servers are announced as mcp_server resources: the platform forwards MCP
 // calls for them as mcp_request frames, which this package sends to the local URL and answers with mcp_response.
 // device resources run configured local programs for their commands, may run a source program whose output
@@ -62,6 +62,16 @@ type Config struct {
 	MCPServers []MCPServer `json:"mcp_servers,omitempty"`
 	Devices    []Device    `json:"devices,omitempty"`
 
+	// StateDir holds the command journal (journal.json) and the event outbox (outbox.json) that survive restarts
+	// (Edge reliability spec, sections 4.3 and 5.2). Default: the key_file's directory, else the config file's.
+	// Relative paths resolve against the config file's directory. Two configs must not share one.
+	StateDir string `json:"state_dir,omitempty"`
+	// JournalSlots is the journal's capacity: 4 to 64 (default 64).
+	JournalSlots int `json:"journal_slots,omitempty"`
+	// OutboxRAM and OutboxPersistent are the event outbox capacities in records (default 256 each, at most 4096).
+	OutboxRAM        int `json:"outbox_ram,omitempty"`
+	OutboxPersistent int `json:"outbox_persistent,omitempty"`
+
 	dir  string // the config file's directory: relative key_file and command dirs resolve against it
 	path string // the config file itself (a key in it is rewritten on rotation)
 }
@@ -100,6 +110,15 @@ type Device struct {
 	Source *Program `json:"source,omitempty"`
 	// Desired is an optional program that applies the desired state set in the cloud (see desired.go).
 	Desired *DesiredProgram `json:"desired,omitempty"`
+	// Resolver is an optional program run once, when connect starts, for each journal-tracked command of this
+	// device that was running when connect last stopped (it reads interrupted). It gets {"id","command","seq"} on
+	// stdin, may look at the hardware, and prints {"status":"done"|"failed","result":{…},"error":"…"}: that verdict
+	// is recorded and reported. Nothing printed, or a non-zero exit, means it cannot tell (Edge reliability spec,
+	// section 4.6).
+	Resolver *DesiredProgram `json:"resolver,omitempty"`
+	// StateHistory sends every changed state as a history record through the outbox: off (default), ram or
+	// persistent (Edge reliability spec, section 6.2).
+	StateHistory string `json:"state_history,omitempty"`
 }
 
 // DesiredProgram applies a desired state: it gets the desired state (only the keys to set) as JSON on stdin and
@@ -121,18 +140,37 @@ type Command struct {
 	Run     []string `json:"run"`
 	Dir     string   `json:"dir,omitempty"`
 	Timeout Duration `json:"timeout,omitempty"`
+
+	// Delivery policy (Edge reliability spec, section 3): a preset (online_only, queue_until_expiry, desired_state,
+	// confirmed; default by class) and stricter overrides. Passed to the platform in the capability document.
+	Delivery       string `json:"delivery,omitempty"`
+	MaxQueueS      *int   `json:"max_queue_s,omitempty"`
+	Tracking       string `json:"tracking,omitempty"`
+	Retry          string `json:"retry,omitempty"`
+	MaxTriggerAgeS *int   `json:"max_trigger_age_s,omitempty"`
 }
 
 // Event is one declared event.
 type Event struct {
 	Description   string          `json:"description,omitempty"`
 	PayloadSchema json.RawMessage `json:"payload_schema,omitempty"`
+	// Durability is ram (default: kept in memory until the platform acknowledges it) or persistent (kept in
+	// outbox.json, so it survives a restart). Fallback ram lets a persistent event stay in memory when it cannot be
+	// written. Overflow (drop_oldest, the default, or drop_newest) says what a full outbox does; MaxAgeS drops an
+	// event that waited longer.
+	Durability string `json:"durability,omitempty"`
+	Fallback   string `json:"fallback,omitempty"`
+	Overflow   string `json:"overflow,omitempty"`
+	MaxAgeS    *int   `json:"max_age_s,omitempty"`
 }
 
 // Program is a program run without a shell.
 type Program struct {
 	Run []string `json:"run"`
 	Dir string   `json:"dir,omitempty"`
+	// Outcomes (source programs only): write each event's emit outcome as one JSON line to the program's stdin,
+	// {"event":…,"key":…,"id":…,"outcome":"persisted"} (see source.go).
+	Outcomes bool `json:"outcomes,omitempty"`
 }
 
 // Duration reads "30s"-style strings (or a number of seconds) from JSON.
@@ -237,6 +275,12 @@ func (c *Config) validate() error {
 			add("provisioning.hardware_id must be 1-64 characters of [A-Za-z0-9:_-]")
 		}
 	}
+	if c.JournalSlots != 0 && (c.JournalSlots < minJournalSlots || c.JournalSlots > maxJournalSlots) {
+		add("journal_slots must be %d to %d", minJournalSlots, maxJournalSlots)
+	}
+	if c.OutboxRAM < 0 || c.OutboxRAM > maxOutboxRecords || c.OutboxPersistent < 0 || c.OutboxPersistent > maxOutboxRecords {
+		add("outbox_ram and outbox_persistent must be 0 to %d", maxOutboxRecords)
+	}
 	if len(c.MCPServers)+len(c.Devices) == 0 {
 		add("declare at least one entry in mcp_servers or devices")
 	}
@@ -307,16 +351,47 @@ func (c *Config) validate() error {
 			if cmd.Timeout < 0 || time.Duration(cmd.Timeout) > maxCmdTimeout {
 				add("%s.timeout must be between 0 and %s", cw, maxCmdTimeout)
 			}
+			if !oneOf(cmd.Delivery, "", "online_only", "queue_until_expiry", "desired_state", "confirmed") {
+				add("%s.delivery must be online_only, queue_until_expiry, desired_state or confirmed", cw)
+			}
+			if q := cmd.MaxQueueS; q != nil && (*q < 0 || *q > 86400 || (cmd.Delivery == "online_only" && *q != 0)) {
+				add("%s.max_queue_s must be 0 to 86400 (0 with online_only)", cw)
+			}
+			if !oneOf(cmd.Tracking, "", "journal", "volatile") {
+				add("%s.tracking must be journal or volatile", cw)
+			}
+			if !oneOf(cmd.Retry, "", "never", "proven_not_executed", "idempotent") {
+				add("%s.retry must be never, proven_not_executed or idempotent", cw)
+			}
+			if a := cmd.MaxTriggerAgeS; a != nil && (*a < 1 || *a > 86400) {
+				add("%s.max_trigger_age_s must be 1 to 86400", cw)
+			}
 		}
 		for _, name := range sortedKeys(d.Events) {
 			if !namePattern.MatchString(name) {
 				add("%s.events.%s: event name must match %s", where, name, namePattern)
 			}
-			if ev := d.Events[name]; !absentJSON(ev.PayloadSchema) {
+			ev := d.Events[name]
+			if !absentJSON(ev.PayloadSchema) {
 				if err := checkSchema(ev.PayloadSchema); err != nil {
 					add("%s.events.%s.payload_schema: %v", where, name, err)
 				}
 			}
+			if !oneOf(ev.Durability, "", "ram", "persistent") {
+				add("%s.events.%s.durability must be ram or persistent", where, name)
+			}
+			if !oneOf(ev.Fallback, "", "none", "ram") || (ev.Fallback == "ram" && ev.Durability != "persistent") {
+				add("%s.events.%s.fallback must be none, or ram for a persistent event", where, name)
+			}
+			if !oneOf(ev.Overflow, "", "drop_oldest", "drop_newest") {
+				add("%s.events.%s.overflow must be drop_oldest or drop_newest", where, name)
+			}
+			if a := ev.MaxAgeS; a != nil && (*a < 1 || *a > 604800) {
+				add("%s.events.%s.max_age_s must be 1 to 604800", where, name)
+			}
+		}
+		if !oneOf(d.StateHistory, "", "off", "ram", "persistent") {
+			add("%s.state_history must be off, ram or persistent", where)
 		}
 		if !absentJSON(d.StateSchema) {
 			if err := checkSchema(d.StateSchema); err != nil {
@@ -339,6 +414,9 @@ func (c *Config) validate() error {
 			if d.Desired.Timeout < 0 || time.Duration(d.Desired.Timeout) > maxCmdTimeout {
 				add("%s.desired.timeout must be between 0 and %s", where, maxCmdTimeout)
 			}
+		}
+		if r := d.Resolver; r != nil && (len(r.Run) == 0 || strings.TrimSpace(r.Run[0]) == "" || r.Timeout < 0 || time.Duration(r.Timeout) > maxCmdTimeout) {
+			add("%s.resolver.run must name a program; its timeout at most %s", where, maxCmdTimeout)
 		}
 	}
 	if len(problems) == 0 {
@@ -493,18 +571,28 @@ type capResource struct {
 	Commands     map[string]capCommand `json:"commands,omitempty"`
 	Events       map[string]capEvent   `json:"events,omitempty"`
 	StateSchema  json.RawMessage       `json:"state_schema,omitempty"`
+	StateHistory string                `json:"state_history,omitempty"`
 	MCPURL       string                `json:"mcp_url,omitempty"`
 }
 
 type capCommand struct {
-	Description string          `json:"description,omitempty"`
-	Class       string          `json:"class"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Description    string          `json:"description,omitempty"`
+	Class          string          `json:"class"`
+	InputSchema    json.RawMessage `json:"input_schema"`
+	Delivery       string          `json:"delivery,omitempty"`
+	MaxQueueS      *int            `json:"max_queue_s,omitempty"`
+	Tracking       string          `json:"tracking,omitempty"`
+	Retry          string          `json:"retry,omitempty"`
+	MaxTriggerAgeS *int            `json:"max_trigger_age_s,omitempty"`
 }
 
 type capEvent struct {
 	Description   string          `json:"description,omitempty"`
 	PayloadSchema json.RawMessage `json:"payload_schema,omitempty"`
+	Durability    string          `json:"durability,omitempty"`
+	Fallback      string          `json:"fallback,omitempty"`
+	Overflow      string          `json:"overflow,omitempty"`
+	MaxAgeS       *int            `json:"max_age_s,omitempty"`
 }
 
 // maxHelloCapsBytes leaves room for the rest of the hello frame inside the 64 KB frame limit.
@@ -518,7 +606,7 @@ func (c *Config) CapabilityDocument() ([]byte, error) {
 		doc.Resources = append(doc.Resources, capResource{Key: m.Key, ResourceType: "mcp_server", Name: m.Name, MCPURL: publicMCPURL(m.URL)})
 	}
 	for _, d := range c.Devices {
-		r := capResource{Key: d.Key, ResourceType: "device", Name: d.Name, StateSchema: d.StateSchema}
+		r := capResource{Key: d.Key, ResourceType: "device", Name: d.Name, StateSchema: d.StateSchema, StateHistory: d.StateHistory}
 		if len(d.Commands) > 0 {
 			r.Commands = map[string]capCommand{}
 			for name, cmd := range d.Commands {
@@ -530,18 +618,47 @@ func (c *Config) CapabilityDocument() ([]byte, error) {
 				if absentJSON(schema) {
 					schema = json.RawMessage(`{"type":"object","additionalProperties":false}`)
 				}
-				r.Commands[name] = capCommand{Description: cmd.Description, Class: class, InputSchema: schema}
+				r.Commands[name] = capCommand{Description: cmd.Description, Class: class, InputSchema: schema, Delivery: cmd.Delivery,
+					MaxQueueS: cmd.MaxQueueS, Tracking: cmd.Tracking, Retry: cmd.Retry, MaxTriggerAgeS: cmd.MaxTriggerAgeS}
 			}
 		}
 		if len(d.Events) > 0 {
 			r.Events = map[string]capEvent{}
 			for name, ev := range d.Events {
-				r.Events[name] = capEvent(ev)
+				r.Events[name] = capEvent{Description: ev.Description, PayloadSchema: ev.PayloadSchema, Durability: ev.Durability,
+					Fallback: ev.Fallback, Overflow: ev.Overflow, MaxAgeS: ev.MaxAgeS}
 			}
 		}
 		doc.Resources = append(doc.Resources, r)
 	}
 	return json.Marshal(doc)
+}
+
+func oneOf(v string, allowed ...string) bool {
+	for _, a := range allowed {
+		if v == a {
+			return true
+		}
+	}
+	return false
+}
+
+// StateDirPath is where the journal and the outbox are kept, or "" when there is no such place (a config that was
+// not loaded from a file and names no absolute state_dir): the client then runs without them.
+func (c *Config) StateDirPath() string {
+	if c.StateDir != "" {
+		p := c.resolvePath(c.StateDir)
+		if filepath.IsAbs(p) {
+			return p
+		}
+		return ""
+	}
+	if c.KeyFile != "" {
+		if p := c.resolvePath(c.KeyFile); filepath.IsAbs(p) {
+			return filepath.Dir(p)
+		}
+	}
+	return c.dir
 }
 
 func publicMCPURL(raw string) string {

@@ -12,9 +12,6 @@ import (
 // the keys to set) as JSON on stdin; the state it prints, or else the last reported state with the desired keys set,
 // is then reported. Desired states run on the device's command queue goroutine, one at a time with its commands;
 // only the latest waiting one runs.
-//
-// welcome.recheck (decision D3) lists command ids whose answer the platform never received; each id still in a
-// device's dedup window is answered again with its stored ack.
 
 // setDesired records the latest desired state for the device and wakes its runner.
 func (d *deviceRunner) setDesired(state json.RawMessage) {
@@ -50,7 +47,7 @@ func (d *deviceRunner) applyDesired(ctx context.Context, desired json.RawMessage
 	default:
 		state = mergeState(d.c.out.lastState(d.dev.Key), desired)
 	}
-	d.c.out.setState(d.dev.Key, state)
+	d.c.out.setState(&d.dev, state)
 	d.c.log.Printf("connect: %s: desired state applied in %d ms", d.dev.Key, time.Since(start).Milliseconds())
 }
 
@@ -76,26 +73,4 @@ func (c *Client) onDesired(f inbound) {
 		return
 	}
 	d.setDesired(st)
-}
-
-// answerRecheck sends the stored ack of every rechecked command id a device still remembers. Ids no device
-// remembers get nothing: their outcome stays unknown on the platform.
-func (c *Client) answerRecheck(s *session, ids []string) {
-	answered := 0
-	for _, id := range ids {
-		if id == "" {
-			continue
-		}
-		for _, k := range sortedKeys(c.devices) {
-			if frame := c.devices[k].stored(id); frame != nil {
-				if err := s.send(frame); err == nil {
-					answered++
-				}
-				break
-			}
-		}
-	}
-	if len(ids) > 0 {
-		c.log.Printf("connect: the platform asked about %d command(s) whose answer it missed; answered %d from memory", len(ids), answered)
-	}
 }
