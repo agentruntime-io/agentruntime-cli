@@ -179,7 +179,7 @@ AGENTRUNTIME_MCP_URL, AGENTRUNTIME_PROFILE) > saved profile > defaults.`,
 		a.workflowsCmd(), a.runCmd(), a.awaitCmd(), a.inspectCmd(), a.approveCmd(true), a.approveCmd(false),
 		a.runsCmd(), a.tasksCmd(),
 		a.catalogCmd(), a.tenantDataCmd(), a.secretsCmd(), a.patsCmd(), a.analyticsCmd(), a.projectsCmd(),
-		a.connectCmd(),
+		a.connectCmd(), a.firmwareCmd(),
 		a.upgradeCmd(), a.versionCmd(),
 	)
 	return root

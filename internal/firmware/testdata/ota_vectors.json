@@ -1,0 +1,295 @@
+{
+  "canonical": [
+    {
+      "canonical": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "manifest": {
+        "v": 1,
+        "product": "pump-ctl",
+        "target": "esp32",
+        "version": "1.4.0",
+        "security_version": 3,
+        "size": 20,
+        "sha256": "c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328",
+        "key_id": "k_0b9343b0651d6ce5",
+        "created_at": "2026-12-11T10:00:00Z"
+      },
+      "name": "spec example shape"
+    },
+    {
+      "canonical": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"a.b_c-d\",\"security_version\":0,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":16777216,\"target\":\"esp32c6\",\"v\":1,\"version\":\"2.0.0-rc.1+b7\"}",
+      "manifest": {
+        "v": 1,
+        "product": "a.b_c-d",
+        "target": "esp32c6",
+        "version": "2.0.0-rc.1+b7",
+        "security_version": 0,
+        "size": 16777216,
+        "sha256": "c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328",
+        "key_id": "k_0b9343b0651d6ce5",
+        "created_at": "2026-12-11T10:00:00Z"
+      },
+      "name": "zero security version, large size"
+    }
+  ],
+  "comment": "Edge OTA manifest and signature test vectors (Edge Phase 5 part C, EDGE_PHASE5_SPEC.md section 4). Shared by control-service internal/edge, agentruntime-cli internal/firmware and edge-arduino EdgeOta: change all three together. The private keys are TEST KEYS published on purpose; never trust them in real firmware. Signatures are base64 DER ECDSA P-256 over SHA-256 of the manifest bytes. verify: platform checks (key a is the registered key). device: library checks in D14 order (download not included).",
+  "device": [
+    {
+      "device": {
+        "product": "pump-ctl",
+        "security_version": 3,
+        "slot_bytes": 1310720,
+        "target": "esp32",
+        "trusted_key_ids": [
+          "k_0b9343b0651d6ce5"
+        ]
+      },
+      "expect": "ok",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "accepted",
+      "sig": "MEYCIQC1S2qjqeCOjcmN/K5JSmgQqGwKXHj6D9VFKqv1nKJlugIhAMYQE8Rl8Vxe/TAez8fC5iigjcHcgCsxXAXqZCFWVsT5"
+    },
+    {
+      "device": {
+        "product": "pump-ctl",
+        "security_version": 3,
+        "slot_bytes": 1310720,
+        "target": "esp32",
+        "trusted_key_ids": [
+          "k_0b9343b0651d6ce5",
+          "k_7e4b736afedcf40f"
+        ]
+      },
+      "expect": "ok",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_7e4b736afedcf40f\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "second trusted key (changeover)",
+      "sig": "MEUCIA0Zn1PHxaVSUJhhMtDb7dDwvZ7Ywa4iMo3g/j++yIpcAiEAhPtQcJx1gDMfAYhwyqIJLciqdiC842y55O/M2AOkrWM="
+    },
+    {
+      "device": {
+        "product": "pump-ctl",
+        "security_version": 3,
+        "slot_bytes": 1310720,
+        "target": "esp32",
+        "trusted_key_ids": [
+          "k_0b9343b0651d6ce5"
+        ]
+      },
+      "expect": "untrusted_key",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_7e4b736afedcf40f\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "key not trusted by the firmware",
+      "sig": "MEUCIGDuoeFl9523khFpREqgU/2DXbgtWRGVamXDUSk3b2UtAiEA1tdknzlSvIdBjvcDMsOhNwjX5I90KU8YFgUKPMznQKE="
+    },
+    {
+      "device": {
+        "product": "pump-ctl",
+        "security_version": 3,
+        "slot_bytes": 1310720,
+        "target": "esp32",
+        "trusted_key_ids": [
+          "k_0b9343b0651d6ce5"
+        ]
+      },
+      "expect": "bad_signature",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "signature wrong",
+      "sig": "MEQCICi4qXQCNCya7GpXnddLMGz+RzbX6unSERFM1jmC/wgrAiBgul4BAQ5Z3B8KFq1yjkVzGyxtUaXzoOKuvFWy4G195A=="
+    },
+    {
+      "device": {
+        "product": "pump-ctl",
+        "security_version": 3,
+        "slot_bytes": 1310720,
+        "target": "esp32",
+        "trusted_key_ids": [
+          "k_0b9343b0651d6ce5"
+        ]
+      },
+      "expect": "wrong_product",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"fan-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "other product",
+      "sig": "MEUCIQDKLX+GERJYNswdQgQCt7J0x/UzdlhyFlIYh5FZ9HrhFQIgJDOPT7uecRnYAdffFWS2HZ5z9pT1kzMwzGJo6rfniqk="
+    },
+    {
+      "device": {
+        "product": "pump-ctl",
+        "security_version": 3,
+        "slot_bytes": 1310720,
+        "target": "esp32",
+        "trusted_key_ids": [
+          "k_0b9343b0651d6ce5"
+        ]
+      },
+      "expect": "wrong_target",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32s3\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "other target",
+      "sig": "MEUCIQCM96g3QRS/2qqjUyFDYkwKGFvWQO78kaKd00Czb+T1ygIgZE6hK3zfi32xhDWF0KcVSPDAbE1WVr4AcRC0U74Un7A="
+    },
+    {
+      "device": {
+        "product": "pump-ctl",
+        "security_version": 3,
+        "slot_bytes": 1310720,
+        "target": "esp32",
+        "trusted_key_ids": [
+          "k_0b9343b0651d6ce5"
+        ]
+      },
+      "expect": "security_version_too_low",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":2,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "security version lower than stored",
+      "sig": "MEQCIGTGwkBqKcoq8FPr60DOwWnWtLd4STth1MhdfTFwrhDwAiBrbfX7di0Up0tUCP2Dx8mSB13L5ClEvPiopn9VByWyWQ=="
+    },
+    {
+      "device": {
+        "product": "pump-ctl",
+        "security_version": 3,
+        "slot_bytes": 1310720,
+        "target": "esp32",
+        "trusted_key_ids": [
+          "k_0b9343b0651d6ce5"
+        ]
+      },
+      "expect": "ok",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":4,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "security version higher than stored",
+      "sig": "MEUCIQCRwXjgk4RfQZAV/xV70l4eu/rqHqsMpis8VXs67lj3UAIgXkxPEvCxnxoHRhy4HRLDwV8ZfNPBDlw5PwnrUYQAe90="
+    },
+    {
+      "device": {
+        "product": "pump-ctl",
+        "security_version": 3,
+        "slot_bytes": 1310720,
+        "target": "esp32",
+        "trusted_key_ids": [
+          "k_0b9343b0651d6ce5"
+        ]
+      },
+      "expect": "too_large",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":1310721,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "image larger than the slot",
+      "sig": "MEUCIANO070U0gRmlwlSxRHWZ+HBFXIIsTMMJYTQ7mEQlmYVAiEA78URkX8Vp/K4NKxju9lvt8GF3FC0jsWPeK/jaVoAnWU="
+    },
+    {
+      "device": {
+        "product": "pump-ctl",
+        "security_version": 3,
+        "slot_bytes": 1310720,
+        "target": "esp32",
+        "trusted_key_ids": [
+          "k_0b9343b0651d6ce5"
+        ]
+      },
+      "expect": "ok",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":1310720,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "image exactly the slot",
+      "sig": "MEUCIHjvwXfGvxPgy0Di/EC8cf7YqtJYa1iUswPum/EC9M3AAiEAnuXHZQ81NxD8YuP7Y++oJWm4s6h0ac2kmzB1Z4QtY7Q="
+    },
+    {
+      "device": {
+        "product": "pump-ctl",
+        "security_version": 3,
+        "slot_bytes": 1310720,
+        "target": "esp32",
+        "trusted_key_ids": [
+          "k_0b9343b0651d6ce5"
+        ]
+      },
+      "expect": "invalid_manifest",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\", \"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "not canonical",
+      "sig": "MEUCIQDm+/qRrTRQs1+pIaP3XrU9Y6pJ57p9QhCiLhpBU2XaIAIgerPttitn7dBbNsftjOFT/8IT+GyRxeXyRmDELLyJmLQ="
+    }
+  ],
+  "image_ascii": "edge-ota test image\n",
+  "keys": {
+    "a": {
+      "private_pem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg7X9ysxj2G6FwUvqY\nWPW3/nKixFtNpRXkBSXLQKXSojShRANCAATonrkSIgHqEwTMFEMhRKMMNhkqrWdo\nwwJJ/XDElHtHiOG/KJuscnZilbKfVHTEUf/1jPa2KX3zGDJy48XisqOE\n-----END PRIVATE KEY-----\n",
+      "public_pem": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE6J65EiIB6hMEzBRDIUSjDDYZKq1n\naMMCSf1wxJR7R4jhvyibrHJ2YpWyn1R0xFH/9Yz2til98xgycuPF4rKjhA==\n-----END PUBLIC KEY-----\n",
+      "key_id": "k_0b9343b0651d6ce5"
+    },
+    "b": {
+      "private_pem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgBquEoZ0fjsUyHSWS\nfr5aCu4zJmCpeBoS76ElLWCDMS6hRANCAAQU4XVUySyC+HffQz9KkicqARIV2X9C\ns0gyeAToF62lSD6lkBmrRSLhxrhRMzA0u38HzrduzoQvGA8Jf12a63UD\n-----END PRIVATE KEY-----\n",
+      "public_pem": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEFOF1VMksgvh330M/SpInKgESFdl/\nQrNIMngE6BetpUg+pZAZq0Ui4ca4UTMwNLt/B863bs6ELxgPCX9dmut1Aw==\n-----END PUBLIC KEY-----\n",
+      "key_id": "k_7e4b736afedcf40f"
+    }
+  },
+  "verify": [
+    {
+      "expect": "ok",
+      "key": "a",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "valid",
+      "sig": "MEUCIBBcU/09YG/TKxOFGWlyMWgLQDebWDGUJB1y0/+1/wllAiEAxLjXr+y79vVhyOJIlP0p0H3F4yeLm45zvCy8PQ3QL4k="
+    },
+    {
+      "expect": "bad_signature",
+      "key": "a",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.1\"}",
+      "name": "manifest changed after signing",
+      "sig": "MEUCIBBcU/09YG/TKxOFGWlyMWgLQDebWDGUJB1y0/+1/wllAiEAxLjXr+y79vVhyOJIlP0p0H3F4yeLm45zvCy8PQ3QL4k="
+    },
+    {
+      "expect": "untrusted_key",
+      "key": "a",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_7e4b736afedcf40f\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "signed by key b, checked with key a",
+      "sig": "MEUCIQCfFI2lPP3Dmf/ajkSt0cyubuSXtUVseRIGMgA6530PDQIgE2yHwupmkkw+efEtl28Xf6fbhZ56sRWF5McZ5hnyy34="
+    },
+    {
+      "expect": "bad_signature",
+      "key": "a",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "names key a but signed by key b",
+      "sig": "MEUCIQDwL6kwAeb9t96omkDo4SGZKkErWYAN+U8EDz+vqsTaPQIgW6tjMJ2EcC8aUHwvJzbx9waeHTKrp72GZNGq9fmHUWE="
+    },
+    {
+      "expect": "bad_signature",
+      "key": "a",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "signature not base64",
+      "sig": "!!notbase64!!"
+    },
+    {
+      "expect": "bad_signature",
+      "key": "a",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "signature bit flipped",
+      "sig": "MEUCIBBcU/09YG/TKxOFGWlyMWgLQDebWDGUJB1y0/+1/wllAiEAxLjXr+y79vVhyOJIlP0p0H3F4yeLm45zvCy8PQ3QL4g="
+    },
+    {
+      "expect": "not_canonical",
+      "key": "a",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\", \"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "whitespace (not canonical), validly signed",
+      "sig": "MEYCIQDIh1LnrNsMcSmuPJAb4vau3FFxV43YZWAVi93A7m06jQIhAOiLo8vN8pdJ1THFDGIE7kgLJRMMY461fRwQpozAxwKf"
+    },
+    {
+      "expect": "not_canonical",
+      "key": "a",
+      "manifest": "{\"v\":1,\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"version\":\"1.4.0\"}",
+      "name": "keys out of order (not canonical), validly signed",
+      "sig": "MEUCIQD0jetNKwWIjJSg2Dmk5brsbcb4XM4g4FJJD7BypVFtWQIgI7q1L3AHR8WaNQdWkdy7mzJaiXwOf9QqUgYBPKsk7Co="
+    },
+    {
+      "expect": "invalid_manifest",
+      "key": "a",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\",\"zz\":1}",
+      "name": "unknown key, validly signed",
+      "sig": "MEQCICcfDX2hg3VKRVqrby199Q3b1meEJYH18R+FXGuewxRlAiA7+EpPlVFIFHzVS55ODXVunOtELZB+F7Ckiwl9L6AKrg=="
+    },
+    {
+      "expect": "invalid_manifest",
+      "key": "a",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"Pump-Ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":1,\"version\":\"1.4.0\"}",
+      "name": "product with upper case, validly signed",
+      "sig": "MEYCIQCsTB3jMyGd6Ei6HXkrUehodlvEd5yWtSggJnoTJf+o2wIhANnxy8rsKZ5OwyC+xCaRKqpFW/iJ8Z/WmznmRmNDu9ds"
+    },
+    {
+      "expect": "invalid_manifest",
+      "key": "a",
+      "manifest": "{\"created_at\":\"2026-12-11T10:00:00Z\",\"key_id\":\"k_0b9343b0651d6ce5\",\"product\":\"pump-ctl\",\"security_version\":3,\"sha256\":\"c376f508efce61cd02515744c066d04a1dd8770eb3f761db068cead0f3af4328\",\"size\":20,\"target\":\"esp32\",\"v\":2,\"version\":\"1.4.0\"}",
+      "name": "manifest version 2, validly signed",
+      "sig": "MEQCIBbf4TqrjYnC7VeBZf6y7qEi1ubUZPk6ZVKplTtf2jU3AiBuFKR0EQ1FHS8TvXwao2eln9f5GogH74u9xcLHnCst3Q=="
+    }
+  ]
+}
