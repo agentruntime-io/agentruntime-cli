@@ -122,6 +122,15 @@ func (d *deviceRunner) stored(id string) (ackFrame, bool) {
 	return ackFrame{}, false
 }
 
+// unrecorded returns the ack of a journal-tracked command that finished in this run whose outcome write failed.
+func (d *deviceRunner) unrecorded(id string) (ackFrame, bool) {
+	a, ok := d.stored(id)
+	if !ok || a.Recorded == nil || *a.Recorded {
+		return ackFrame{}, false
+	}
+	return a, true
+}
+
 func (d *deviceRunner) remember(a ackFrame) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -165,6 +174,13 @@ func (d *deviceRunner) sendAck(a ackFrame) {
 func (d *deviceRunner) answerFromJournal(j cmdJob, e journalEntry) {
 	switch e.St {
 	case jExecuting:
+		// Finished in this run but its outcome could not be written: the answer held in memory, recorded: false
+		// (spec 4.4). Otherwise it is still running and its ack follows.
+		if a, ok := d.unrecorded(j.id); ok {
+			a.Replayed = true
+			d.c.sendAnswer(mustJSON(a))
+			return
+		}
 		d.c.sendAnswer(mustJSON(stageFrame{V: protocolVersion, Type: "stage", ID: j.id, Stage: "executing"}))
 	case jInterrupted:
 		d.c.sendAnswer(mustJSON(outcomeFrame{V: protocolVersion, Type: "outcome", ID: j.id, Seq: e.Seq, Status: "executing", Interrupted: true}))
