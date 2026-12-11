@@ -43,6 +43,8 @@ const (
 
 var namePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 
+var hardwareIDPattern = regexp.MustCompile(`^[A-Za-z0-9:_-]{1,64}$`)
+
 // Config is the connect config file (JSON).
 type Config struct {
 	// URL is the Edge connect route; wss:// always, ws:// only to a loopback host (tests, the conformance server).
@@ -53,10 +55,24 @@ type Config struct {
 	KeyFile string `json:"key_file,omitempty"`
 	KeyEnv  string `json:"key_env,omitempty"`
 
+	// Provisioning (Edge Phase 5): with no endpoint key in key_file yet, trade a provisioning key for this
+	// computer's own endpoint key once and write it to key_file (see provision.go).
+	Provisioning *Provisioning `json:"provisioning,omitempty"`
+
 	MCPServers []MCPServer `json:"mcp_servers,omitempty"`
 	Devices    []Device    `json:"devices,omitempty"`
 
 	dir string // the config file's directory: relative key_file and command dirs resolve against it
+}
+
+// Provisioning names the provisioning key (arp_…, one key for a batch of machines) and this machine's hardware id.
+// The provisioning key comes from KeyEnv (AGENTRUNTIME_EDGE_PROVISIONING_KEY by default) or KeyFile, never a flag.
+type Provisioning struct {
+	KeyEnv  string `json:"key_env,omitempty"`
+	KeyFile string `json:"key_file,omitempty"`
+	// HardwareID identifies this machine to the platform (1-64 characters [A-Za-z0-9:_-]). Default: derived from
+	// /etc/machine-id (an app-specific hash, so the machine id itself is not sent).
+	HardwareID string `json:"hardware_id,omitempty"`
 }
 
 // MCPServer is a local MCP server exposed as an mcp_server resource.
@@ -206,6 +222,17 @@ func (c *Config) validate() error {
 	if c.Key != "" {
 		if err := checkKey(c.Key); err != nil {
 			add("key: %v", err)
+		}
+	}
+	if p := c.Provisioning; p != nil {
+		if c.KeyFile == "" {
+			add("provisioning needs key_file: the endpoint key it gets is written there")
+		}
+		if p.KeyEnv != "" && p.KeyFile != "" {
+			add("provisioning: set only one of key_env and key_file")
+		}
+		if p.HardwareID != "" && !hardwareIDPattern.MatchString(p.HardwareID) {
+			add("provisioning.hardware_id must be 1-64 characters of [A-Za-z0-9:_-]")
 		}
 	}
 	if len(c.MCPServers)+len(c.Devices) == 0 {
@@ -429,11 +456,22 @@ func (c *Config) ResolveKey(getenv func(string) string) (string, error) {
 // secretEnvNames are environment variables removed from the environment of the programs this package starts: the
 // endpoint key must not reach them.
 func (c *Config) secretEnvNames() []string {
-	names := []string{DefaultKeyEnv}
+	names := []string{DefaultKeyEnv, DefaultProvisioningKeyEnv}
 	if c.KeyEnv != "" && c.KeyEnv != DefaultKeyEnv {
 		names = append(names, c.KeyEnv)
 	}
+	if p := c.Provisioning; p != nil && p.KeyEnv != "" && p.KeyEnv != DefaultProvisioningKeyEnv {
+		names = append(names, p.KeyEnv)
+	}
 	return names
+}
+
+// resolvePath resolves a path from the config against the config file's directory.
+func (c *Config) resolvePath(p string) string {
+	if p != "" && !filepath.IsAbs(p) && c.dir != "" {
+		return filepath.Join(c.dir, p)
+	}
+	return p
 }
 
 // ---------------------------------------------------------------------------------------------------------------

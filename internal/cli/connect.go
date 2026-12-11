@@ -59,11 +59,21 @@ Config (JSON), default ` + "`<user config dir>/agentruntime/connect.json`" + `:
     ]
   }
 
+Many machines from one key (provisioning): add a "provisioning" block and a key_file.
+With no key in key_file yet, connect sends the provisioning key (arp_…, from
+AGENTRUNTIME_EDGE_PROVISIONING_KEY or provisioning.key_env / provisioning.key_file)
+and this machine's hardware id (provisioning.hardware_id, default a hash of
+/etc/machine-id) to the router once, writes the endpoint key it gets to key_file
+(mode 0600) and connects with it; later runs just read key_file:
+
+  {"key_file": "edge.key", "provisioning": {}, "devices": [...]}
+
 Only what the platform accepts (shown on connect) is usable; new or loosened commands
 wait for approval in the Console. Reconnects with backoff; stops when the key is revoked.`,
 		Example: `  agentruntime connect --check                 # check the config, print the capability document
   agentruntime connect                         # connect with the default config
-  agentruntime connect --config ./edge.json -v`,
+  agentruntime connect --config ./edge.json -v
+  AGENTRUNTIME_EDGE_PROVISIONING_KEY=arp_… agentruntime connect   # first run of a provisioned machine`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if cfgPath == "" {
@@ -86,10 +96,6 @@ wait for approval in the Console. Reconnects with backoff; stops when the key is
 					cfgPath, len(cfg.MCPServers), len(cfg.Devices), cfg.KeySource())
 				return render.JSON(a.Out, rawJSON(doc))
 			}
-			key, err := cfg.ResolveKey(os.Getenv)
-			if err != nil {
-				return &ExitErr{Code: ExitUsage, Err: err}
-			}
 			base := cmd.Context()
 			if base == nil {
 				base = context.Background()
@@ -97,11 +103,30 @@ wait for approval in the Console. Reconnects with backoff; stops when the key is
 			// No --timeout here: connect runs until stopped.
 			ctx, stop := signal.NotifyContext(base, os.Interrupt, syscall.SIGTERM)
 			defer stop()
+			logger := log.New(a.Err, "", log.LstdFlags)
+			if cfg.NeedsProvisioning() {
+				// Edge Phase 5: no endpoint key in key_file yet; trade the provisioning key for one, once.
+				_, pending, err := connect.Provision(ctx, connect.ProvisionOptions{Config: cfg, Version: version.Version, Logger: logger})
+				var refused *connect.ProvisionRefusedError
+				if errors.As(err, &refused) {
+					return &ExitErr{Code: ExitError, Err: err}
+				}
+				if err != nil {
+					return err
+				}
+				if pending {
+					logger.Printf("this machine waits for an admin's approval in the Console; connecting keeps retrying until then")
+				}
+			}
+			key, err := cfg.ResolveKey(os.Getenv)
+			if err != nil {
+				return &ExitErr{Code: ExitUsage, Err: err}
+			}
 			err = connect.Run(ctx, connect.Options{
 				Config:  cfg,
 				Key:     key,
 				Version: version.Version,
-				Logger:  log.New(a.Err, "", log.LstdFlags),
+				Logger:  logger,
 				Verbose: verbose,
 			})
 			if errors.Is(err, connect.ErrRevoked) {
