@@ -645,6 +645,37 @@ as a 502 with a JSON-RPC error.
 The end-to-end test runs `connect` against the relay from `agentruntime-mcp-go` with a fake control backend.
 It is its own module, so the CLI does not depend on the relay: `cd e2e && go test ./...`.
 
+## Firmware updates (AgentRuntime Edge)
+
+Sign firmware on your own computer and upload it for over-the-air updates of Edge
+devices. The private key never leaves your computer: the platform stores only the
+public key and checks every upload against it, and each device checks the signature
+again before it boots the new image.
+
+```sh
+# once: make a key (keep the private .pem offline) and register the .pub
+agentruntime firmware keygen --out ./keys
+
+# every release: sign, then upload (the files are checked locally first)
+agentruntime firmware sign --key ./keys/firmware-signing.pem --product pump-ctl \
+    --target esp32 --version 1.4.0 --security-version 3 build/pump.bin
+agentruntime firmware upload --manifest manifest.json --sig manifest.sig --image build/pump.bin \
+    --register-key ./keys/firmware-signing.pub --key-name "Release key" --notes "fixes the pump timeout"
+
+# or hand over one file (the Console accepts it too)
+agentruntime firmware bundle --manifest manifest.json --sig manifest.sig --image build/pump.bin \
+    --pub ./keys/firmware-signing.pub --out pump-1.4.0.arfw
+agentruntime firmware upload pump-1.4.0.arfw
+```
+
+- `sign` runs offline. The key is read from a file (`--key <file>`, `--key -` for standard input, or the
+  file named by `AGENTRUNTIME_FIRMWARE_KEY_FILE`), never from a value on the command line. A passphrase-protected
+  key is refused.
+- `--security-version` is the anti-rollback number: a device refuses an image numbered lower than the one it runs.
+- `upload` needs the workspace admin right. `--register-key` registers the public key first (once per key); a key
+  that was revoked in the Console cannot be used again.
+- Images are at most 16 MiB; each product, target and version can be uploaded once.
+
 ## Scripting and coding agents
 
 - `--json` prints raw JSON; `--no-color` disables colors.

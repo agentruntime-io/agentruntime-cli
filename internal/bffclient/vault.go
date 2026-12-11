@@ -177,6 +177,11 @@ var vaultFallbacks = fallbackSet{
 
 // call sends one request to a vault route. A 2xx answer is returned; anything else becomes an *APIError.
 func (c *Client) call(ctx context.Context, method, path string, query url.Values, payload any) (*reply, error) {
+	return c.callWith(ctx, vaultFallbacks, method, path, query, payload)
+}
+
+// callWith is call with the sentences of another family of routes.
+func (c *Client) callWith(ctx context.Context, fb fallbackSet, method, path string, query url.Values, payload any) (*reply, error) {
 	var raw []byte
 	if payload != nil {
 		var err error
@@ -189,7 +194,7 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 		return nil, err
 	}
 	if r.Status < 200 || r.Status > 299 {
-		return nil, apiError(r.Status, r.Header, r.Body, vaultFallbacks)
+		return nil, apiError(r.Status, r.Header, r.Body, fb)
 	}
 	return r, nil
 }
