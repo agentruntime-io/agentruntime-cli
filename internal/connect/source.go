@@ -4,210 +4,19 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os/exec"
 	"strings"
-	"sync"
 	"time"
 )
 
 const (
-	// Client-side limits, a little under the relay's (10 events/s with a burst of 50; 1 state report per second per
-	// resource), so arrival jitter never pushes a frame over them.
-	eventRate        = 9.0
-	eventBurst       = 50.0
-	stateInterval    = 1100 * time.Millisecond
-	maxQueuedEvents  = 256
-	maxEventAge      = time.Minute // an event that waited longer for a connection is dropped, not delivered late
 	maxEventKeyBytes = 256
 	maxSourceLine    = maxFrameBytes
 	sourceRestartMax = time.Minute
+	outcomeQueue     = 256
 )
-
-type queuedEvent struct {
-	resource, event, key string
-	payload              json.RawMessage
-	at                   time.Time
-}
-
-type eventFrame struct {
-	V        int             `json:"v"`
-	Type     string          `json:"type"`
-	Resource string          `json:"resource"`
-	Event    string          `json:"event"`
-	Key      string          `json:"key"`
-	Payload  json.RawMessage `json:"payload"`
-}
-
-type stateFrame struct {
-	V        int             `json:"v"`
-	Type     string          `json:"type"`
-	Resource string          `json:"resource"`
-	State    json.RawMessage `json:"state"`
-}
-
-type stateSlot struct {
-	state   json.RawMessage
-	pending bool
-	sentAt  time.Time
-}
-
-// outbox sends events and state reports while a connection is ready, within the rate limits. Events wait (up to a
-// minute) for a connection; the latest state of each resource is sent again after every new welcome.
-type outbox struct {
-	c      *Client
-	notify chan struct{}
-
-	mu     sync.Mutex
-	events []queuedEvent
-	states map[string]*stateSlot
-	tokens float64
-	at     time.Time
-	now    func() time.Time
-}
-
-func newOutbox(c *Client) *outbox {
-	return &outbox{c: c, notify: make(chan struct{}, 1), states: map[string]*stateSlot{}, tokens: eventBurst, at: time.Now(), now: time.Now}
-}
-
-func (o *outbox) poke() {
-	select {
-	case o.notify <- struct{}{}:
-	default:
-	}
-}
-
-func (o *outbox) addEvent(e queuedEvent) {
-	o.mu.Lock()
-	if len(o.events) >= maxQueuedEvents {
-		o.events = o.events[1:]
-		o.c.log.Printf("connect: event queue full; dropped the oldest event")
-	}
-	o.events = append(o.events, e)
-	o.mu.Unlock()
-	o.poke()
-}
-
-func (o *outbox) setState(resource string, state json.RawMessage) {
-	o.mu.Lock()
-	s := o.states[resource]
-	if s == nil {
-		s = &stateSlot{}
-		o.states[resource] = s
-	}
-	s.state, s.pending = state, true
-	o.mu.Unlock()
-	o.poke()
-}
-
-// lastState is the latest state of a resource (reported or waiting), or nil.
-func (o *outbox) lastState(resource string) json.RawMessage {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if s := o.states[resource]; s != nil {
-		return s.state
-	}
-	return nil
-}
-
-// onWelcome marks every known state for sending again: a new connection starts without it.
-func (o *outbox) onWelcome() {
-	o.mu.Lock()
-	for _, s := range o.states {
-		if s.state != nil {
-			s.pending = true
-		}
-	}
-	o.mu.Unlock()
-}
-
-func (o *outbox) run(ctx context.Context) {
-	for {
-		wait := o.flush()
-		t := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return
-		case <-o.notify:
-		case <-t.C:
-		}
-		t.Stop()
-	}
-}
-
-// flush sends what it may now and returns how long to wait before trying again.
-func (o *outbox) flush() time.Duration {
-	const idle = time.Hour
-	s := o.c.readySession()
-	if s == nil {
-		return idle // poked on the next welcome
-	}
-	next := idle
-	now := o.now()
-
-	o.mu.Lock()
-	if now.After(o.at) {
-		o.tokens += now.Sub(o.at).Seconds() * eventRate
-		if o.tokens > eventBurst {
-			o.tokens = eventBurst
-		}
-		o.at = now
-	}
-	var send [][]byte
-	for len(o.events) > 0 {
-		e := o.events[0]
-		if now.Sub(e.at) > maxEventAge {
-			o.events = o.events[1:]
-			o.c.log.Printf("connect: dropped event %s/%s: it waited over %s for a connection", e.resource, e.event, maxEventAge)
-			continue
-		}
-		if !o.c.isAccepted(e.resource, "") {
-			o.events = o.events[1:]
-			o.c.log.Printf("connect: dropped event %s/%s: the resource is not accepted", e.resource, e.event)
-			continue
-		}
-		if o.tokens < 1 {
-			if w := time.Duration((1 - o.tokens) / eventRate * float64(time.Second)); w < next {
-				next = w + time.Millisecond
-			}
-			break
-		}
-		o.tokens--
-		o.events = o.events[1:]
-		b, _ := json.Marshal(eventFrame{V: protocolVersion, Type: "event", Resource: e.resource, Event: e.event, Key: e.key, Payload: e.payload})
-		send = append(send, b)
-	}
-	for _, res := range sortedKeys(o.states) {
-		st := o.states[res]
-		if !st.pending {
-			continue
-		}
-		if !o.c.isAccepted(res, "") {
-			continue // sent after a welcome that accepts it
-		}
-		if due := st.sentAt.Add(stateInterval); now.Before(due) {
-			if w := due.Sub(now); w < next {
-				next = w
-			}
-			continue
-		}
-		st.pending, st.sentAt = false, now
-		b, _ := json.Marshal(stateFrame{V: protocolVersion, Type: "state", Resource: res, State: st.state})
-		send = append(send, b)
-	}
-	o.mu.Unlock()
-
-	for _, b := range send {
-		if err := s.send(b); err != nil {
-			o.c.log.Printf("connect: an event or state report was not sent: %v", err)
-			break
-		}
-	}
-	return next
-}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Source programs.
@@ -262,61 +71,102 @@ func runSourceOnce(ctx context.Context, c *Client, d *deviceRunner) error {
 	if err != nil {
 		return err
 	}
+	// With outcomes on, each event's emit outcome is written to the program's stdin as one JSON line. A program
+	// that does not read them only loses outcomes (the queue drops when full): it is never blocked.
+	var outcomes chan []byte
+	var stdin io.WriteCloser
+	if src.Outcomes {
+		if stdin, err = p.StdinPipe(); err != nil {
+			return err
+		}
+	}
 	if err := p.Start(); err != nil {
 		return err
+	}
+	if stdin != nil {
+		outcomes = make(chan []byte, outcomeQueue)
+		done := make(chan struct{})
+		defer func() { close(outcomes); <-done }()
+		go func() {
+			defer close(done)
+			defer stdin.Close()
+			broken := false
+			for line := range outcomes {
+				if !broken {
+					if _, err := stdin.Write(line); err != nil {
+						broken = true
+					}
+				}
+			}
+		}()
 	}
 	sc := bufio.NewScanner(out)
 	sc.Buffer(make([]byte, 0, 4096), maxSourceLine)
 	for sc.Scan() {
-		c.handleSourceLine(d, sc.Bytes())
+		ans := c.handleSourceLine(d, sc.Bytes())
+		if outcomes != nil && ans != nil {
+			select {
+			case outcomes <- ans:
+			default:
+			}
+		}
 	}
 	return p.Wait()
 }
 
-func (c *Client) handleSourceLine(d *deviceRunner, line []byte) {
+// emitAnswer is the line a source program with outcomes on reads for each event.
+type emitAnswer struct {
+	Event   string `json:"event"`
+	Key     string `json:"key,omitempty"`
+	ID      string `json:"id,omitempty"`
+	Outcome string `json:"outcome"`
+}
+
+// handleSourceLine takes one line of a source program; for an event it returns the outcome line.
+func (c *Client) handleSourceLine(d *deviceRunner, line []byte) []byte {
 	line = bytes.TrimSpace(line)
 	if len(line) == 0 {
-		return
+		return nil
 	}
 	var l sourceLine
 	if line[0] != '{' || json.Unmarshal(line, &l) != nil {
 		c.log.Printf("connect: %s source: ignored a line that is not a JSON object", d.dev.Key)
-		return
+		return nil
 	}
 	switch {
 	case l.Event != "":
-		if _, ok := d.dev.Events[l.Event]; !ok {
+		ans := emitAnswer{Event: l.Event, Key: l.Key}
+		ev, ok := d.dev.Events[l.Event]
+		switch {
+		case !ok:
 			c.log.Printf("connect: %s source: ignored event %q, which the config does not declare", d.dev.Key, truncate(l.Event, 64))
-			return
-		}
-		key := l.Key
-		if key == "" {
-			key = newKey() // without a key the platform cannot drop duplicates; a fresh one at least marks it unique
-		}
-		if len(key) > maxEventKeyBytes {
+			ans.Outcome = emitNotAccepted
+		case len(l.Key) > maxEventKeyBytes:
 			c.log.Printf("connect: %s source: ignored an event whose key is over %d bytes", d.dev.Key, maxEventKeyBytes)
-			return
+			ans.Outcome = emitRejectedSize
+		default:
+			// Without a key the record id is the platform's dedupe key, so a resend is still dropped there.
+			payload := l.Payload
+			if absentJSON(payload) {
+				payload = json.RawMessage(`{}`)
+			}
+			ans.Outcome, ans.ID = c.out.emit(kindEvent, d.dev.Key, l.Event, l.Key, payload, eventOptions(ev))
+			if !emitOK(ans.Outcome) {
+				c.log.Printf("connect: %s source: event %s not kept: %s", d.dev.Key, truncate(l.Event, 64), ans.Outcome)
+			}
 		}
-		payload := l.Payload
-		if absentJSON(payload) {
-			payload = json.RawMessage(`{}`)
-		}
-		c.out.addEvent(queuedEvent{resource: d.dev.Key, event: l.Event, key: key, payload: payload, at: time.Now()})
+		b, _ := json.Marshal(ans)
+		return append(b, '\n')
 	case !absentJSON(l.State):
 		if absentJSON(d.dev.StateSchema) {
 			c.log.Printf("connect: %s source: ignored a state report; the config declares no state_schema", d.dev.Key)
-			return
+			return nil
 		}
-		c.out.setState(d.dev.Key, append(json.RawMessage(nil), l.State...))
+		c.out.setState(&d.dev, l.State)
 	default:
 		c.log.Printf("connect: %s source: ignored a line with neither event nor state", d.dev.Key)
 	}
-}
-
-func newKey() string {
-	b := make([]byte, 12)
-	_, _ = rand.Read(b)
-	return "ac-" + hex.EncodeToString(b)
+	return nil
 }
 
 // logWriter logs each line a program writes to stderr.

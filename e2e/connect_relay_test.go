@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +35,15 @@ func TestMain(m *testing.M) {
 		case "echo":
 			in, _ := io.ReadAll(os.Stdin)
 			fmt.Printf(`{"switched":true,"args":%s}`+"\n", in)
+		case "count":
+			if f, err := os.OpenFile(os.Args[3], os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+				_, _ = f.WriteString("ran\n")
+				_ = f.Close()
+			}
+			fmt.Println(`{"dispensed":1}`)
+		case "door":
+			fmt.Println(`{"event":"door","key":"door-1","payload":{}}`)
+			time.Sleep(time.Hour)
 		case "source":
 			fmt.Println(`{"state":{"relay":true}}`)
 			fmt.Println(`{"event":"button_pressed","key":"press-1","payload":{"count":1}}`)
@@ -44,18 +54,25 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func helper(mode string) []string {
+func helper(mode string, args ...string) []string {
 	exe, _ := os.Executable()
-	return []string{exe, "connect-helper", mode}
+	return append([]string{exe, "connect-helper", mode}, args...)
 }
 
-// fakeControl is the control-service side of the relay's EdgeBackend: one key, every announced resource accepted
-// with id res_<key>, every command accepted.
+// fakeControl is the control-service side of the relay's EdgeBackend (protocol v2): one key, every announced
+// resource accepted with id res_<key>, every command accepted. Each announce is a new session (epoch + 1) of
+// generation 1; recheck is what the next announce answers.
 type fakeControl struct {
-	mu     sync.Mutex
-	conn   []relay.EdgeConnectivity
-	events []relay.EdgeEvent
-	states []relay.EdgeState
+	mu       sync.Mutex
+	conn     []relay.EdgeConnectivity
+	events   []relay.EdgeEvent
+	states   []relay.EdgeState
+	reports  []relay.EdgeCommandReport
+	health   []json.RawMessage
+	devices  []json.RawMessage
+	epoch    int64
+	recheck  []relay.EdgeRecheck
+	eventIDs map[string]bool
 }
 
 func (f *fakeControl) Verify(_ context.Context, key string) (relay.EdgeIdentity, error) {
@@ -80,7 +97,12 @@ func (f *fakeControl) Announce(_ context.Context, _ relay.EdgeEndpoint, a relay.
 	if err := json.Unmarshal(a.Capabilities, &doc); err != nil {
 		return relay.EdgeWelcome{}, &relay.EdgeRefusal{Code: "invalid_capabilities", Message: err.Error()}
 	}
-	var w relay.EdgeWelcome
+	f.mu.Lock()
+	f.epoch++
+	w := relay.EdgeWelcome{Epoch: f.epoch, Generation: 1, Recheck: f.recheck}
+	f.recheck = nil
+	f.devices = append(f.devices, a.Device)
+	f.mu.Unlock()
 	for _, r := range doc.Resources {
 		w.Resources = append(w.Resources, relay.EdgeResource{ID: "res_" + r.Key, Key: r.Key, ResourceType: r.ResourceType, Name: r.Name,
 			Capabilities: relay.EdgeCapabilities{Commands: r.Commands, Events: r.Events, StateSchema: r.StateSchema, MCPURL: r.MCPURL}})
@@ -95,11 +117,47 @@ func (f *fakeControl) Connectivity(_ context.Context, _ relay.EdgeEndpoint, c re
 	return nil
 }
 
-func (f *fakeControl) Event(_ context.Context, _ relay.EdgeEndpoint, ev relay.EdgeEvent) error {
+func (f *fakeControl) Events(_ context.Context, _ relay.EdgeEndpoint, _ int64, evs []relay.EdgeEvent) ([]relay.EdgeEventReceipt, error) {
 	f.mu.Lock()
-	f.events = append(f.events, ev)
+	defer f.mu.Unlock()
+	if f.eventIDs == nil {
+		f.eventIDs = map[string]bool{}
+	}
+	var out []relay.EdgeEventReceipt
+	for _, ev := range evs {
+		status := relay.EdgeEventDuplicate
+		if !f.eventIDs[ev.ID] {
+			f.eventIDs[ev.ID] = true
+			f.events = append(f.events, ev)
+			status = relay.EdgeEventStored
+		}
+		out = append(out, relay.EdgeEventReceipt{ID: ev.ID, Status: status})
+	}
+	return out, nil
+}
+
+func (f *fakeControl) CommandReport(_ context.Context, _ relay.EdgeEndpoint, _ int64, r relay.EdgeCommandReport) (relay.EdgeReportAnswer, error) {
+	f.mu.Lock()
+	f.reports = append(f.reports, r)
+	f.mu.Unlock()
+	return relay.EdgeReportAnswer{Changed: true}, nil
+}
+
+func (f *fakeControl) RecheckNext(context.Context, relay.EdgeEndpoint, int64, relay.EdgeRecheckFrame) ([]relay.EdgeRecheck, bool, error) {
+	return nil, false, nil
+}
+
+func (f *fakeControl) Health(_ context.Context, _ relay.EdgeEndpoint, _ int64, storage json.RawMessage) error {
+	f.mu.Lock()
+	f.health = append(f.health, storage)
 	f.mu.Unlock()
 	return nil
+}
+
+func (f *fakeControl) reportList() []relay.EdgeCommandReport {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]relay.EdgeCommandReport(nil), f.reports...)
 }
 
 func (f *fakeControl) State(_ context.Context, _ relay.EdgeEndpoint, st relay.EdgeState) error {
@@ -188,6 +246,7 @@ func TestConnectThroughTheRelay(t *testing.T) {
 		"url": "ws" + strings.TrimPrefix(router.URL, "http") + relay.EdgeConnectPath,
 		"mcp_servers": []map[string]any{{"key": "desk", "name": "Desk MCP", "url": local.URL + "/mcp",
 			"headers": map[string]string{"X-Local-Token": "local-only"}}},
+		"state_dir": t.TempDir(),
 		"devices": []map[string]any{{"key": "relay1", "name": "Living room switch",
 			"commands": map[string]any{"set_relay": map[string]any{"class": "undoable", "run": helper("echo"),
 				"input_schema": map[string]any{"type": "object", "properties": map[string]any{"on": map[string]any{"type": "boolean"}}, "required": []string{"on"}}}},
@@ -273,12 +332,13 @@ func TestConnectThroughTheRelay(t *testing.T) {
 	t.Logf("MCP: initialize, tools/list %v and tools/call echo went through the relay to the local server", names)
 
 	// A device command through the relay's command call, as the router's device_command does.
-	cmdRes := srv.SendEdgeCommand(context.Background(), endpointID, relay.EdgeCommand{ID: "cmd_e2e_1", Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`), Timeout: 10 * time.Second})
+	epoch := srv.EdgeEpoch(endpointID)
+	cmdRes := srv.SendEdgeCommand(context.Background(), endpointID, relay.EdgeCommand{ID: "cmd_e2e_1", Seq: 1, Epoch: epoch, Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`), Timeout: 10 * time.Second})
 	if cmdRes.Status != relay.EdgeCommandDone || !strings.Contains(string(cmdRes.Result), `"switched":true`) || !strings.Contains(string(cmdRes.Result), `"on":true`) {
 		t.Fatalf("device command: %+v", cmdRes)
 	}
-	again := srv.SendEdgeCommand(context.Background(), endpointID, relay.EdgeCommand{ID: "cmd_e2e_1", Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
-	if again.Status != relay.EdgeCommandDone || string(again.Result) != string(cmdRes.Result) {
+	again := srv.SendEdgeCommand(context.Background(), endpointID, relay.EdgeCommand{ID: "cmd_e2e_1", Seq: 1, Epoch: epoch, Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
+	if again.Status != relay.EdgeCommandDone || string(again.Result) != string(cmdRes.Result) || !again.Replayed {
 		t.Fatalf("repeated command id: %+v", again)
 	}
 	t.Logf("device command set_relay: %s %s", cmdRes.Status, cmdRes.Result)
@@ -288,7 +348,8 @@ func TestConnectThroughTheRelay(t *testing.T) {
 	for {
 		conn, events, states := control.snapshot()
 		if len(events) > 0 && len(states) > 0 && len(conn) > 0 {
-			if events[0].Event != "button_pressed" || events[0].EventKey != endpointID+":press-1" || string(states[0].State) != `{"relay":true}` || conn[0].Status != relay.EdgeOnline {
+			if events[0].Event != "button_pressed" || events[0].EventKey != endpointID+":press-1" || events[0].Kind != "event" || events[0].Boot != 1 || events[0].HSeq < 1 ||
+				string(states[0].State) != `{"relay":true}` || states[0].Epoch != epoch || conn[0].Status != relay.EdgeOnline {
 				t.Fatalf("event %+v state %+v connectivity %+v", events[0], states[0], conn[0])
 			}
 			break
@@ -397,4 +458,132 @@ func TestLargeToolsListThroughTheRelay(t *testing.T) {
 		t.Fatalf("the default 4 MB limit was not agreed:\n%s", logs.String())
 	}
 	t.Logf("tools/list of %d tools, %d bytes, through the relay in one frame", len(list.Result.Tools), len(body))
+}
+
+// Protocol v2 end to end: a journal-tracked command with stages and a recorded ack, its repeat and a stale duplicate,
+// the recheck answered from the journal after a restart, acknowledged events across boots, and the drain hint.
+func TestReliabilityThroughTheRelay(t *testing.T) {
+	control := &fakeControl{}
+	srv := relay.NewServer(relay.ServerConfig{AuthToken: relayToken, EdgeBackend: control})
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+	router := httptest.NewServer(mux)
+	defer router.Close()
+
+	dir := t.TempDir()
+	countFile := filepath.Join(t.TempDir(), "count.txt")
+	cfgJSON, _ := json.Marshal(map[string]any{
+		"url":       "ws" + strings.TrimPrefix(router.URL, "http") + relay.EdgeConnectPath,
+		"state_dir": dir,
+		"devices": []map[string]any{{"key": "pump",
+			"commands": map[string]any{"dispense": map[string]any{"class": "final", "delivery": "confirmed", "run": helper("count", countFile)}},
+			"events":   map[string]any{"door": map[string]any{"durability": "persistent"}},
+			"source":   map[string]any{"run": helper("door")}}},
+	})
+	cfg, err := connect.ParseConfig(cfgJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &logSink{}
+	run := func() func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- connect.Run(ctx, connect.Options{Config: cfg, Key: edgeKey, Version: "e2e", Logger: log.New(logs, "", 0), Verbose: true,
+				Backoff: func(int) time.Duration { return 50 * time.Millisecond }})
+		}()
+		return func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Error("connect did not stop")
+			}
+		}
+	}
+	defer func() {
+		if t.Failed() {
+			t.Logf("connect log:\n%s", logs.String())
+		}
+	}()
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for !ok() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	hasReport := func(id, report string) bool {
+		for _, r := range control.reportList() {
+			if r.ID == id && r.Report == report {
+				return true
+			}
+		}
+		return false
+	}
+	stop := run()
+	waitFor("the first connection", func() bool { return srv.EdgeConnected(endpointID) })
+	epoch := srv.EdgeEpoch(endpointID)
+	ctx := context.Background()
+
+	res := srv.SendEdgeCommand(ctx, endpointID, relay.EdgeCommand{ID: "cmd_j1", Seq: 7, Epoch: epoch, Journal: true, Resource: "pump", Command: "dispense", Timeout: 10 * time.Second})
+	if res.Status != relay.EdgeCommandDone || res.Recorded == nil || !*res.Recorded || !strings.Contains(string(res.Result), "dispensed") {
+		t.Fatalf("journal-tracked command: %+v", res)
+	}
+	waitFor("the stage reports", func() bool { return hasReport("cmd_j1", "received") && hasReport("cmd_j1", "executing") })
+	again := srv.SendEdgeCommand(ctx, endpointID, relay.EdgeCommand{ID: "cmd_j1", Seq: 7, Epoch: epoch, Journal: true, Resource: "pump", Command: "dispense", Timeout: 10 * time.Second})
+	if again.Status != relay.EdgeCommandDone || !again.Replayed {
+		t.Fatalf("repeat: %+v", again)
+	}
+	old := srv.SendEdgeCommand(ctx, endpointID, relay.EdgeCommand{ID: "cmd_old", Seq: 3, Epoch: epoch, Journal: true, Resource: "pump", Command: "dispense", Timeout: 10 * time.Second})
+	if old.Status != relay.EdgeCommandFailed || !old.NotExecuted || old.Code != "stale_command" {
+		t.Fatalf("stale duplicate: %+v", old)
+	}
+	waitFor("the refusal report", func() bool { return hasReport("cmd_old", relay.EdgeReportRefused) })
+	waitFor("the first door event", func() bool { _, ev, _ := control.snapshot(); return len(ev) == 1 })
+	stop()
+
+	// Restart: the next announce asks about cmd_j1 (ran) and cmd_never (never sent to the device).
+	control.mu.Lock()
+	control.recheck = []relay.EdgeRecheck{{ID: "cmd_j1", Seq: 7, Generation: 1, Boot: 1, Tracking: "journal"}, {ID: "cmd_never", Seq: 9, Generation: 1, Boot: 1, Tracking: "journal"}}
+	control.mu.Unlock()
+	stop = run()
+	defer stop()
+	waitFor("the recheck answers", func() bool {
+		return hasReport("cmd_j1", relay.EdgeReportDone) && hasReport("cmd_never", relay.EdgeReportRecheckNotExecuted)
+	})
+	waitFor("the second boot's door event", func() bool { _, ev, _ := control.snapshot(); return len(ev) == 2 })
+	_, events, _ := control.snapshot()
+	if events[0].Boot != 1 || events[1].Boot != 2 || events[0].ID == events[1].ID || events[1].Generation != 1 || events[0].Kind != "event" {
+		t.Fatalf("events %+v", events)
+	}
+	control.mu.Lock()
+	var devs []map[string]any
+	for _, d := range control.devices {
+		var m map[string]any
+		_ = json.Unmarshal(d, &m)
+		devs = append(devs, m)
+	}
+	control.mu.Unlock()
+	if len(devs) != 2 || devs[1]["boot"] != float64(2) || devs[1]["generation"] != float64(1) || jsonOf(devs[0]["journal"]) != jsonOf(devs[1]["journal"]) {
+		t.Fatalf("hello device blocks %v", devs)
+	}
+	if b, _ := os.ReadFile(countFile); strings.Count(string(b), "ran") != 1 {
+		t.Fatalf("dispense ran %d times", strings.Count(string(b), "ran"))
+	}
+
+	// Drain: the router closes with a reconnect hint; connect waits it out, then honours Retry-After.
+	srv.Drain(ctx, relay.EdgeDrainOptions{Window: 100 * time.Millisecond, ReconnectSpread: 2 * time.Second, FlushTimeout: time.Second})
+	waitFor("the drain hint and the 503", func() bool {
+		l := logs.String()
+		return strings.Contains(l, "as the platform asked") && strings.Contains(l, "cannot take the connection now (503)")
+	})
+}
+
+func jsonOf(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
 }

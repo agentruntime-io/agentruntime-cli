@@ -637,10 +637,36 @@ agentruntime connect --config ./edge.json -v
 
 On connect it prints what the platform accepted; commands that are new or loosened wait for approval in the
 Console and are refused until then. It reconnects with backoff and jitter, answers each command id once
-(a repeated id gets the stored answer, also when the platform asks again after a reconnect about a command whose
-answer it missed), refuses a command whose `ttl_ms` has passed, and stops when the key is revoked. Device frames are limited to 64 KB. MCP calls and answers may be larger when the platform allows it
-(4 MB by default; `connect` prints the limit on connect); an answer over the limit is returned to the caller
-as a 502 with a JSON-RPC error.
+(a repeated id gets the stored answer), refuses a command whose `ttl_ms` has passed or that belongs to an
+earlier session, and stops when the key is revoked. Device frames are limited to 64 KB. MCP calls and answers
+may be larger when the platform allows it (4 MB by default; `connect` prints the limit on connect); an answer
+over the limit is returned to the caller as a 502 with a JSON-RPC error.
+
+### Reliability (Edge protocol v2)
+
+`connect` speaks version 2 of the Edge frames; the platform refuses older clients. It keeps two files in a state
+directory, by default the `key_file`'s directory or else the config file's (`state_dir` sets another; two configs
+must not share one):
+
+- **`journal.json`**, the command journal. Commands the platform marks journal-tracked (by default `final`
+  commands, delivery `confirmed`) are written before the program runs and again with the result, so a repeated
+  command is never run twice, even after a restart, and the platform can ask what happened to a command whose
+  answer it missed. A command left running when `connect` stopped reads *interrupted* and is not run again.
+  `journal_slots` sets its size (4-64, default 64). Without a state directory journal-tracked commands are
+  unavailable.
+- **`outbox.json`**, events that must survive a restart. Every event from the `source` program waits until the
+  platform acknowledges it. Events declared `"durability": "persistent"` are kept in the file; others in memory.
+  A full outbox drops the oldest unsent event of that kind (`"overflow": "drop_oldest"`, the default; the platform
+  is told how many) or refuses the new one (`drop_newest`); `max_age_s` drops events that waited too long.
+  `outbox_ram` and `outbox_persistent` set the capacities (default 256 records each).
+
+Commands may declare a delivery policy (`delivery`: `online_only`, `queue_until_expiry`, `desired_state`,
+`confirmed`; `max_queue_s`, `tracking`, `retry`, `max_trigger_age_s`), and a device may keep state history
+(`"state_history": "ram"` or `"persistent"`): these go to the platform in the capability document. With
+`"source": {"run": [...], "outcomes": true}` the source program reads one JSON line on stdin per event it printed,
+for example `{"event":"door","key":"d-1","id":"1.4.17","outcome":"persisted"}`; the outcome is `persisted`,
+`buffered_volatile`, `rejected_capacity`, `rejected_size`, `storage_failed`, `rejected_rate` or `not_accepted`.
+When the router restarts it asks `connect` to come back after a short, random wait, which `connect` follows.
 
 The end-to-end test runs `connect` against the relay from `agentruntime-mcp-go` with a fake control backend.
 It is its own module, so the CLI does not depend on the relay: `cd e2e && go test ./...`.

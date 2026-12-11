@@ -2,8 +2,6 @@ package connect
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -23,7 +21,7 @@ func TestDesiredStateRunsTheProgramAndReports(t *testing.T) {
 	c.welcome(map[string][]string{"pi": {}, "lamp": {}, "broken": {}, "plain": {"x"}})
 
 	desired := func(resource string, state any) {
-		c.send(map[string]any{"v": 1, "type": "desired", "resource": resource, "state": state})
+		c.send(map[string]any{"v": 2, "type": "desired", "resource": resource, "state": state})
 	}
 	stateOf := func(resource string) map[string]any {
 		t.Helper()
@@ -55,7 +53,7 @@ func TestDesiredStateRunsTheProgramAndReports(t *testing.T) {
 	desired("broken", map[string]any{"led": true})
 	desired("plain", map[string]any{"led": true})
 	desired("nope", map[string]any{"led": true})
-	c.send(map[string]any{"v": 1, "type": "desired", "resource": "pi", "state": []int{1}})
+	c.send(map[string]any{"v": 2, "type": "desired", "resource": "pi", "state": []int{1}})
 	time.Sleep(1200 * time.Millisecond) // lamp's state interval
 	desired("lamp", map[string]any{"led": false})
 	if st := stateOf("lamp"); st["level"] != float64(3) || st["led"] != false {
@@ -65,42 +63,6 @@ func TestDesiredStateRunsTheProgramAndReports(t *testing.T) {
 		if !strings.Contains(logs.String(), s) {
 			t.Errorf("log lacks %q:\n%s", s, logs.String())
 		}
-	}
-}
-
-func TestRecheckAnswersRememberedCommands(t *testing.T) {
-	edge := newFakeEdge(t, testKey)
-	countFile := filepath.Join(t.TempDir(), "count.txt")
-	cfg := mustConfig(t, `{"url":`+jsonString(edge.url())+`,"devices":[{"key":"pi","commands":{
-		"count":{"run":`+jsonString(helperRun("count", countFile))+`}}}]}`)
-	_, logs := startClient(t, Options{Config: cfg, Key: testKey, Backoff: func(int) time.Duration { return 20 * time.Millisecond }})
-	c := edge.accept(5 * time.Second)
-	c.expect("hello", "", 5*time.Second)
-	c.welcome(map[string][]string{"pi": {"count"}})
-	c.send(map[string]any{"v": 1, "type": "command", "id": "c-ran", "resource": "pi", "command": "count"})
-	first := c.expect("ack", "c-ran", 10*time.Second)
-	c.kill()
-
-	c = edge.accept(5 * time.Second)
-	c.expect("hello", "", 5*time.Second)
-	c.send(map[string]any{"v": 1, "type": "welcome", "endpoint_id": "ep_test", "accepted": map[string][]string{"pi": {"count"}},
-		"pending": map[string]any{}, "recheck": []string{"c-never", "c-ran"}})
-	again := c.expect("ack", "c-ran", 5*time.Second)
-	if jsonString(again) != jsonString(first) {
-		t.Fatalf("recheck answered %v, first answer %v", again, first)
-	}
-	select {
-	case m := <-c.frames:
-		if str(m["type"]) == "ack" {
-			t.Fatalf("answered an id it never saw: %v", m)
-		}
-	case <-time.After(700 * time.Millisecond):
-	}
-	if b, _ := os.ReadFile(countFile); strings.Count(string(b), "ran") != 1 {
-		t.Fatalf("the program ran %d times", strings.Count(string(b), "ran"))
-	}
-	if !strings.Contains(logs.String(), "asked about 2 command(s) whose answer it missed; answered 1 from memory") {
-		t.Errorf("log:\n%s", logs.String())
 	}
 }
 

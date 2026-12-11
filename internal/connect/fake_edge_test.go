@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -63,6 +64,25 @@ func helperMain(mode string, args []string) int {
 		d["flag"] = os.Getenv(envDesired)
 		out, _ := json.Marshal(d)
 		fmt.Println(string(out))
+	case "door-events":
+		// Three persistent events, then nothing until killed.
+		for i := 0; i < 3; i++ {
+			fmt.Printf("{\"event\":\"door\",\"key\":\"d-%d\",\"payload\":{\"i\":%d}}\n", i, i)
+		}
+		time.Sleep(time.Hour)
+	case "source-outcomes":
+		// Two events, then every outcome line read from stdin is appended to args[0].
+		fmt.Println(`{"event":"door","key":"k1"}`)
+		fmt.Println(`{"event":"nope"}`)
+		sc := bufio.NewScanner(os.Stdin)
+		for sc.Scan() {
+			f, err := os.OpenFile(args[0], os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+			if err != nil {
+				return 2
+			}
+			_, _ = f.WriteString(sc.Text() + "\n")
+			_ = f.Close()
+		}
 	case "silent":
 	case "sleep":
 		time.Sleep(5 * time.Second)
@@ -143,6 +163,11 @@ func newFakeEdge(t *testing.T, key string) *fakeEdge {
 		}
 		f.attempts = append(f.attempts, a)
 		f.mu.Unlock()
+		if a.status == 5031 {
+			// 503 with Retry-After: 1, as a draining router answers.
+			a.status = http.StatusServiceUnavailable
+			w.Header().Set("Retry-After", "1")
+		}
 		if a.status != 101 {
 			http.Error(w, http.StatusText(a.status), a.status)
 			return
@@ -224,6 +249,14 @@ func (c *fakeConn) send(v any) {
 	}
 }
 
+// trySend sends a frame and ignores a closed connection.
+func (c *fakeConn) trySend(v any) {
+	b, _ := json.Marshal(v)
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	_ = c.ws.WriteMessage(websocket.TextMessage, b)
+}
+
 // expect waits for the next frame of type typ (and, when id is set, that id), dropping pongs and other types.
 func (c *fakeConn) expect(typ, id string, d time.Duration) map[string]json.RawMessage {
 	c.t.Helper()
@@ -242,8 +275,34 @@ func (c *fakeConn) expect(typ, id string, d time.Duration) map[string]json.RawMe
 	}
 }
 
+// expectAnswer waits for the next ack, error, stage or outcome frame about command id.
+func (c *fakeConn) expectAnswer(id string, d time.Duration) map[string]json.RawMessage {
+	c.t.Helper()
+	deadline := time.After(d)
+	for {
+		select {
+		case m := <-c.frames:
+			switch str(m["type"]) {
+			case "ack", "error", "stage", "outcome":
+				if str(m["id"]) == id {
+					return m
+				}
+			}
+		case <-c.closed:
+			c.t.Fatalf("connection closed while waiting for an answer to %s", id)
+		case <-deadline:
+			c.t.Fatalf("no answer to %s within %s", id, d)
+		}
+	}
+}
+
 func (c *fakeConn) welcome(accepted map[string][]string) {
-	c.send(map[string]any{"v": 1, "type": "welcome", "endpoint_id": "ep_test", "accepted": accepted, "pending": map[string]any{}})
+	c.welcomeEpoch(accepted, 1, 1)
+}
+
+// welcomeEpoch sends a welcome of the given session epoch and generation.
+func (c *fakeConn) welcomeEpoch(accepted map[string][]string, epoch, generation int64) {
+	c.send(map[string]any{"v": 2, "type": "welcome", "endpoint_id": "ep_test", "epoch": epoch, "generation": generation, "accepted": accepted, "pending": map[string]any{}})
 }
 
 func (c *fakeConn) kill() { _ = c.ws.UnderlyingConn().Close() }
