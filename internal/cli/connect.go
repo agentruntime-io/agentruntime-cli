@@ -125,6 +125,7 @@ wait for approval in the Console. Reconnects with backoff; stops when the key is
 			err = connect.Run(ctx, connect.Options{
 				Config:  cfg,
 				Key:     key,
+				Keys:    cfg.KeyStore(),
 				Version: version.Version,
 				Logger:  logger,
 				Verbose: verbose,

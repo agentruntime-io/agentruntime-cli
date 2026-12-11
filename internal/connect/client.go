@@ -9,6 +9,7 @@ import (
 	"log"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,8 +53,11 @@ var ErrRevoked = errors.New("the platform revoked this endpoint key; create or r
 
 // Options configure Run.
 type Options struct {
-	Config  *Config
-	Key     string // the endpoint key (are_…); see Config.ResolveKey
+	Config *Config
+	Key    string // the endpoint key (are_…); see Config.ResolveKey
+	// Keys is where the key can be rewritten (Config.KeyStore); nil: the client does not take rotated keys. Its
+	// keys are tried first, Key last (Edge Phase 5 part D, rekey.go).
+	Keys    KeyStore
 	Version string // reported as the hello's fw
 	Logger  *log.Logger
 	Verbose bool // log every frame type (never payloads)
@@ -78,6 +82,8 @@ type Client struct {
 	cur      *session // the session that received welcome, nil otherwise
 	accepted map[string][]string
 	endpoint string
+	keys     []string // keys to try, best first (rekey.go)
+	keyIdx   int
 }
 
 // New checks the options and prepares a client.
@@ -99,6 +105,18 @@ func New(opts Options) (*Client, error) {
 		return nil, err
 	}
 	c := &Client{opts: opts, cfg: opts.Config, log: opts.Logger, caps: caps, devices: map[string]*deviceRunner{}, mcp: map[string]*mcpProxy{}}
+	if opts.Keys != nil {
+		if stored, err := opts.Keys.Load(); err == nil {
+			for _, k := range stored {
+				if keyEndpoint(k) != "" && keyEndpoint(k) == keyEndpoint(opts.Key) {
+					c.keys = append(c.keys, k)
+				}
+			}
+		}
+	}
+	if !slices.Contains(c.keys, opts.Key) {
+		c.keys = append(c.keys, opts.Key)
+	}
 	c.out = newOutbox(c)
 	for i := range opts.Config.MCPServers {
 		m := opts.Config.MCPServers[i]
@@ -166,8 +184,9 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 	failures := 0
 	c.log.Printf("connect: connecting to %s with %d resource(s); key from %s", c.cfg.URL, len(c.mcp)+len(c.devices), c.cfg.KeySource())
-	for first := true; ; first = false {
-		if !first {
+	immediate := true // the first attempt, a fallback key after a 401, and the reconnect after a rekey go at once
+	for {
+		if !immediate {
 			wait := backoff(failures)
 			if failures < 250 {
 				failures++
@@ -179,6 +198,7 @@ func (c *Client) Run(ctx context.Context) error {
 			case <-time.After(wait):
 			}
 		}
+		immediate = false
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -189,9 +209,15 @@ func (c *Client) Run(ctx context.Context) error {
 			}
 			switch status {
 			case http.StatusUnauthorized:
+				if c.nextKeyAfter401() {
+					immediate = true
+					continue
+				}
 				c.log.Printf("connect: the platform refused the endpoint key (401): it is wrong, unknown or revoked; retrying with backoff")
 			case http.StatusServiceUnavailable:
 				c.log.Printf("connect: the platform cannot check the key now (503)")
+			case http.StatusForbidden:
+				c.log.Printf("connect: this machine waits for an admin's approval in the Console (403 enrollment_pending)")
 			default:
 				c.log.Printf("connect: connect failed: %v", err)
 			}
@@ -213,6 +239,11 @@ func (c *Client) Run(ctx context.Context) error {
 			if failures < 5 {
 				failures = 5
 			}
+		case closeRekey:
+			if res.rekeyed {
+				// The new key is written: reconnect with it at once (Edge Phase 5 D22).
+				failures, immediate = 0, true
+			}
 		}
 	}
 }
@@ -225,7 +256,7 @@ func (c *Client) dial(ctx context.Context) (*websocket.Conn, int, error) {
 	dd := *d
 	dd.HandshakeTimeout = c.timer(c.opts.HandshakeTimeout, handshakeTimeout)
 	h := http.Header{}
-	h.Set("Authorization", "Bearer "+c.opts.Key)
+	h.Set("Authorization", "Bearer "+c.currentKey())
 	h.Set("User-Agent", "agentruntime-cli/"+c.opts.Version+" (connect)")
 	dctx, cancel := context.WithTimeout(ctx, dd.HandshakeTimeout)
 	defer cancel()
@@ -263,6 +294,7 @@ type session struct {
 type sessionResult struct {
 	welcomed    bool
 	closeReason string
+	rekeyed     bool // a rekey frame's key was written and acked
 }
 
 // send writes one text frame; frames over 64 KB are never sent.
@@ -304,6 +336,14 @@ type helloFrame struct {
 	FW           string          `json:"fw"`
 	Capabilities json.RawMessage `json:"capabilities"`
 	Limits       *frameLimits    `json:"limits,omitempty"`
+	// Device says what this client is and supports (Edge Phase 5 section 6).
+	Device *helloDevice `json:"device,omitempty"`
+}
+
+type helloDevice struct {
+	HardwareID string   `json:"hardware_id,omitempty"`
+	Lib        string   `json:"lib"`
+	Features   []string `json:"features"`
 }
 
 // frameLimits is the limits object of hello (what the client takes) and welcome (what is in force).
@@ -339,6 +379,8 @@ type inbound struct {
 	// State is a desired frame's state; Recheck a welcome's command ids to answer again (Edge Phase 3).
 	State   json.RawMessage `json:"state"`
 	Recheck []string        `json:"recheck"`
+	// Key is a rekey frame's new endpoint key (Edge Phase 5 part D). Never logged.
+	Key string `json:"key"`
 }
 
 func (c *Client) runSession(ctx context.Context, ws *websocket.Conn) sessionResult {
@@ -384,7 +426,11 @@ func (c *Client) runSession(ctx context.Context, ws *websocket.Conn) sessionResu
 	}()
 
 	_ = ws.SetReadDeadline(time.Now().Add(idle))
-	hello := helloFrame{V: protocolVersion, Type: "hello", FW: "agentruntime-cli/" + c.opts.Version, Capabilities: c.caps}
+	hello := helloFrame{V: protocolVersion, Type: "hello", FW: "agentruntime-cli/" + c.opts.Version, Capabilities: c.caps,
+		Device: &helloDevice{Lib: "agentruntime-cli/" + c.opts.Version, Features: []string{}}}
+	if c.opts.Keys != nil {
+		hello.Device.Features = append(hello.Device.Features, featureRekey)
+	}
 	if len(c.mcp) > 0 {
 		hello.Limits = &frameLimits{MCPFrameBytes: maxMCPFrameBytes}
 	}
@@ -437,10 +483,15 @@ func (c *Client) runSession(ctx context.Context, ws *websocket.Conn) sessionResu
 			c.logWelcome(f, first)
 			if first {
 				close(welcomed)
+				c.confirmKey()
 			}
 			c.answerRecheck(s, f.Recheck)
 		case "desired":
 			c.onDesired(f)
+		case "rekey":
+			if res.welcomed && c.onRekey(s, f) {
+				res.rekeyed = true
+			}
 		case "command":
 			c.onCommand(s, f, time.Now())
 		case "mcp_request":
