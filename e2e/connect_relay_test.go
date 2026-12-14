@@ -70,6 +70,7 @@ type fakeControl struct {
 	reports  []relay.EdgeCommandReport
 	health   []json.RawMessage
 	devices  []json.RawMessage
+	announce []relay.EdgeAnnouncement
 	epoch    int64
 	recheck  []relay.EdgeRecheck
 	eventIDs map[string]bool
@@ -102,6 +103,7 @@ func (f *fakeControl) Announce(_ context.Context, _ relay.EdgeEndpoint, a relay.
 	w := relay.EdgeWelcome{Epoch: f.epoch, Generation: 1, Recheck: f.recheck}
 	f.recheck = nil
 	f.devices = append(f.devices, a.Device)
+	f.announce = append(f.announce, a)
 	f.mu.Unlock()
 	for _, r := range doc.Resources {
 		w.Resources = append(w.Resources, relay.EdgeResource{ID: "res_" + r.Key, Key: r.Key, ResourceType: r.ResourceType, Name: r.Name,
@@ -586,4 +588,109 @@ func TestReliabilityThroughTheRelay(t *testing.T) {
 func jsonOf(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+// The compact codec end to end: the relay picks it from the binary hello, a command reaches the local program and its
+// ack comes back done, an MCP call and an event cross in binary frames, and the relay applies the asked heartbeat.
+func TestCompactCodecThroughTheRelay(t *testing.T) {
+	control := &fakeControl{}
+	srv := relay.NewServer(relay.ServerConfig{AuthToken: relayToken, EdgeBackend: control})
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+	router := httptest.NewServer(mux)
+	defer router.Close()
+
+	local, _ := localMCPServer(t)
+	countFile := filepath.Join(t.TempDir(), "count.txt")
+	cfgJSON, _ := json.Marshal(map[string]any{
+		"url":         "ws" + strings.TrimPrefix(router.URL, "http") + relay.EdgeConnectPath,
+		"mcp_servers": []map[string]any{{"key": "desk", "name": "Desk MCP", "url": local.URL + "/mcp"}},
+		"state_dir":   t.TempDir(),
+		"devices": []map[string]any{{"key": "pump",
+			"commands": map[string]any{"dispense": map[string]any{"class": "final", "delivery": "confirmed", "run": helper("count", countFile)}},
+			"events":   map[string]any{"door": map[string]any{"durability": "persistent"}},
+			"source":   map[string]any{"run": helper("door")}}},
+	})
+	cfg, err := connect.ParseConfig(cfgJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &logSink{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- connect.Run(ctx, connect.Options{Config: cfg, Key: edgeKey, Version: "e2e", Logger: log.New(logs, "", 0), Verbose: true,
+			Codec: connect.CodecCompact, HeartbeatS: 60})
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("connect did not stop")
+		}
+		if t.Failed() {
+			t.Logf("connect log:\n%s", logs.String())
+		}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for !srv.EdgeConnected(endpointID) {
+		if time.Now().After(deadline) {
+			t.Fatal("the endpoint did not connect")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	control.mu.Lock()
+	ann := append([]relay.EdgeAnnouncement(nil), control.announce...)
+	control.mu.Unlock()
+	if len(ann) != 1 || ann[0].Codec != "compact" || ann[0].HeartbeatS != 60 {
+		t.Fatalf("announce: %+v", ann)
+	}
+
+	// A command reaches the local program; the ack is done and carries its result.
+	epoch := srv.EdgeEpoch(endpointID)
+	res := srv.SendEdgeCommand(context.Background(), endpointID, relay.EdgeCommand{ID: "cmd_c1", Seq: 5, Epoch: epoch, Journal: true, Resource: "pump", Command: "dispense", Timeout: 10 * time.Second})
+	if res.Status != relay.EdgeCommandDone || !strings.Contains(string(res.Result), "dispensed") {
+		t.Fatalf("command through compact frames: %+v", res)
+	}
+	if b, _ := os.ReadFile(countFile); strings.Count(string(b), "ran") != 1 {
+		t.Fatalf("the program ran %d times", strings.Count(string(b), "ran"))
+	}
+
+	// An event crosses in a binary frame.
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		if _, ev, _ := control.snapshot(); len(ev) >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no door event reached the backend")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// An MCP call through the relay (map frames).
+	client := mcp.NewClient(&mcp.Implementation{Name: "platform-e2e", Version: "1"}, nil)
+	transport := &mcp.StreamableClientTransport{
+		Endpoint:             router.URL + relay.MCPInstancePrefix + "res_desk",
+		HTTPClient:           &http.Client{Transport: bearer{token: relayToken, base: http.DefaultTransport}},
+		DisableStandaloneSSE: true,
+		MaxRetries:           -1,
+	}
+	cctx, ccancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer ccancel()
+	session, err := client.Connect(cctx, transport, nil)
+	if err != nil {
+		t.Fatalf("MCP connect through the relay: %v", err)
+	}
+	defer session.Close()
+	out, err := session.CallTool(cctx, &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"text": "compact"}})
+	if err != nil || out.IsError {
+		t.Fatalf("tools/call over compact frames: %v", err)
+	}
+	b, _ := json.Marshal(out.StructuredContent)
+	if !strings.Contains(string(b), "local says: compact") {
+		t.Fatalf("tools/call answer: %s", b)
+	}
 }

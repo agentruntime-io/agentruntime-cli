@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/agentruntime-io/agentruntime-mcp-go/relay/edgecodec"
 )
 
 const (
@@ -31,12 +33,14 @@ const (
 	maxJSONDepth     = 32
 	readLimit        = 1 << 20 // frames above the limit are read and ignored, not fatal
 
-	// Timers of spec section 3.6.
-	idleTimeout      = 90 * time.Second // no frame at all: reconnect
-	handshakeTimeout = 30 * time.Second // TCP, TLS and WebSocket upgrade
-	welcomeTimeout   = 30 * time.Second // hello sent, no welcome
-	backoffCap       = 60 * time.Second
-	writeTimeout     = 10 * time.Second
+	// Timers of spec section 3.6 and, for the heartbeat, the compact protocol spec section 5: the client pings when
+	// it has received no frame for H seconds and reconnects when nothing arrives for H + heartbeatSlack.
+	defaultHeartbeatS = 120              // H before the welcome when --heartbeat is 0
+	heartbeatSlack    = 30               // seconds added to H before the connection counts as dead
+	handshakeTimeout  = 30 * time.Second // TCP, TLS and WebSocket upgrade
+	welcomeTimeout    = 30 * time.Second // hello sent, no welcome
+	backoffCap        = 60 * time.Second
+	writeTimeout      = 10 * time.Second
 
 	maxConcurrentMCP = 16
 
@@ -59,6 +63,12 @@ const (
 // reconnecting with it is pointless (and refused).
 var ErrRevoked = errors.New("the platform revoked this endpoint key; create or rotate a key and update the config")
 
+// Codec names of Options.Codec.
+const (
+	CodecJSON    = "json"
+	CodecCompact = "compact"
+)
+
 // Options configure Run.
 type Options struct {
 	Config *Config
@@ -69,11 +79,18 @@ type Options struct {
 	Version string // reported as the hello's fw
 	Logger  *log.Logger
 	Verbose bool // log every frame type (never payloads)
+	// Codec is "json" (the default, readable frames) or "compact" (binary frames, far fewer bytes).
+	Codec string
+	// HeartbeatS is the heartbeat in seconds the hello asks for; 0 lets the relay decide. The welcome's value, when
+	// it names one, is the one in force.
+	HeartbeatS int
 
 	// Test seams; zero values mean the spec's timers.
-	IdleTimeout, HandshakeTimeout, WelcomeTimeout time.Duration
-	Backoff                                       func(failures int) time.Duration
-	Dialer                                        *websocket.Dialer
+	HandshakeTimeout, WelcomeTimeout time.Duration
+	// HeartbeatUnit is how long one heartbeat "second" lasts (default a second); the 30-second slack scales with it.
+	HeartbeatUnit time.Duration
+	Backoff       func(failures int) time.Duration
+	Dialer        *websocket.Dialer
 
 	// Test seams (the conformance test device in conformance_test.go). writeFile replaces the atomic file write of
 	// the journal and the outbox; local runs a command in process instead of its program ("<resource>/<command>");
@@ -92,10 +109,13 @@ type localCommand func(ctx context.Context, args json.RawMessage) (result json.R
 
 // Client keeps one Edge connection.
 type Client struct {
-	opts    Options
-	cfg     *Config
-	log     *log.Logger
-	caps    json.RawMessage
+	opts Options
+	cfg  *Config
+	log  *log.Logger
+	caps json.RawMessage
+	// codec is the compact codec's state, nil for JSON. It outlives connections on purpose: a command answer that
+	// waits for the next connection still finds its command's attempt number.
+	codec   *edgecodec.Session
 	devices map[string]*deviceRunner
 	mcp     map[string]*mcpProxy
 	out     *outbox
@@ -142,6 +162,14 @@ func New(opts Options) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	switch opts.Codec {
+	case "", CodecJSON, CodecCompact:
+	default:
+		return nil, fmt.Errorf("connect: unknown codec %q (use json or compact)", opts.Codec)
+	}
+	if opts.HeartbeatS < 0 || opts.HeartbeatS > 3600 {
+		return nil, fmt.Errorf("connect: the heartbeat must be 0 (the platform decides) or 1-3600 seconds")
+	}
 	c := &Client{opts: opts, cfg: opts.Config, log: opts.Logger, caps: caps, devices: map[string]*deviceRunner{}, mcp: map[string]*mcpProxy{},
 		inflight: map[string]bool{}}
 	if opts.Keys != nil {
@@ -173,6 +201,17 @@ func New(opts Options) (*Client, error) {
 		outDir = dir
 	} else {
 		c.boot = 1 + rand.Int64N(1<<31-1) // no store: a random boot (spec 5.1)
+	}
+	if opts.Codec == CodecCompact {
+		// connect keeps dynamic description: the numbering comes from the capability document it sends.
+		table, err := edgecodec.DynamicTable(caps)
+		if err != nil {
+			return nil, fmt.Errorf("connect: compact codec: %w", err)
+		}
+		c.codec = edgecodec.NewSession()
+		c.codec.SetTable(table)
+		c.codec.SetBoot(uint32(c.boot))
+		c.codec.SetGeneration(uint32(c.generation))
 	}
 	var onotes []string
 	c.out, onotes = newOutbox(c, outDir, opts.Config.OutboxRAM, opts.Config.OutboxPersistent, c.generation, c.boot, opts.writeFile)
@@ -369,6 +408,12 @@ type session struct {
 	wmu  sync.Mutex
 	done chan struct{}
 
+	// codec is the client's compact codec session, nil on a JSON connection.
+	codec *edgecodec.Session
+	// lastRx is when a frame last arrived (unix nanoseconds); hb is the heartbeat in force, in seconds.
+	lastRx atomic.Int64
+	hb     atomic.Int64
+
 	mcpSlots chan struct{}
 	// mcpLimit is the MCP frame limit of the last welcome: maxFrameBytes until a welcome says more.
 	mcpLimit atomic.Int64
@@ -383,13 +428,30 @@ type sessionResult struct {
 	reconnectAfter time.Duration // close server_shutdown's reconnect_after_ms
 }
 
-// send writes one text frame; frames over 64 KB are never sent.
+// errUnencodable marks a frame the compact codec cannot write. Sending it again would fail the same way.
+var errUnencodable = errors.New("the compact codec cannot encode the frame")
+
+// send writes one frame (a JSON text message, or compact binary messages); frames over 64 KB are never sent.
 func (s *session) send(frame []byte) error { return s.sendLimited(frame, maxFrameBytes) }
 
-// sendLimited writes one text frame of at most limit bytes.
+// sendLimited writes one frame of at most limit bytes. On a compact connection the frame is protocol v2 JSON, which
+// the codec turns into binary messages; the limit applies to what goes on the wire.
 func (s *session) sendLimited(frame []byte, limit int) error {
-	if len(frame) > limit {
-		return fmt.Errorf("frame of %d bytes is over the %d-byte limit", len(frame), limit)
+	var msgs [][]byte
+	mt := websocket.TextMessage
+	if s.codec == nil {
+		msgs = [][]byte{frame}
+	} else {
+		var err error
+		if msgs, err = s.codec.Encode(frame); err != nil {
+			return fmt.Errorf("%w: %v", errUnencodable, err)
+		}
+		mt = websocket.BinaryMessage
+	}
+	for _, m := range msgs {
+		if len(m) > limit {
+			return fmt.Errorf("frame of %d bytes is over the %d-byte limit", len(m), limit)
+		}
 	}
 	select {
 	case <-s.done:
@@ -398,8 +460,13 @@ func (s *session) sendLimited(frame []byte, limit int) error {
 	}
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	_ = s.ws.SetWriteDeadline(time.Now().Add(writeTimeout))
-	return s.ws.WriteMessage(websocket.TextMessage, frame)
+	for _, m := range msgs {
+		_ = s.ws.SetWriteDeadline(time.Now().Add(writeTimeout))
+		if err := s.ws.WriteMessage(mt, m); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *session) sendJSON(v any) error {
@@ -417,9 +484,13 @@ type simpleFrame struct {
 }
 
 type helloFrame struct {
-	V            int             `json:"v"`
-	Type         string          `json:"type"`
-	FW           string          `json:"fw"`
+	V    int    `json:"v"`
+	Type string `json:"type"`
+	FW   string `json:"fw"`
+	// HeartbeatS is the heartbeat this client asks for (0: the relay decides); MaxRx is the largest frame body it
+	// takes (compact protocol spec sections 3 and 5).
+	HeartbeatS   int             `json:"heartbeat_s"`
+	MaxRx        int             `json:"max_rx"`
 	Capabilities json.RawMessage `json:"capabilities"`
 	Limits       *frameLimits    `json:"limits,omitempty"`
 	// Device says what this client is and supports (Edge Phase 5 section 6).
@@ -497,6 +568,8 @@ type inbound struct {
 	Message    string              `json:"message"`
 	Reason     string              `json:"reason"`
 	Limits     *frameLimits        `json:"limits"`
+	// HeartbeatS is a welcome's applied heartbeat in seconds (0: none named).
+	HeartbeatS int `json:"heartbeat_s"`
 	// State is a desired frame's state.
 	State json.RawMessage `json:"state"`
 	// Key is a rekey frame's new endpoint key (Edge Phase 5 part D). Never logged.
@@ -520,11 +593,12 @@ type inbound struct {
 }
 
 func (c *Client) runSession(ctx context.Context, ws *websocket.Conn) sessionResult {
-	s := &session{c: c, ws: ws, done: make(chan struct{}), mcpSlots: make(chan struct{}, maxConcurrentMCP)}
+	s := &session{c: c, ws: ws, codec: c.codec, done: make(chan struct{}), mcpSlots: make(chan struct{}, maxConcurrentMCP)}
 	s.mcpLimit.Store(maxFrameBytes)
+	s.hb.Store(int64(c.requestedHeartbeat()))
+	s.lastRx.Store(time.Now().UnixNano())
 	var res sessionResult
 	ws.SetReadLimit(readLimit)
-	idle := c.timer(c.opts.IdleTimeout, idleTimeout)
 
 	// Hang up when ctx ends, or when no welcome came in time.
 	stop := make(chan struct{})
@@ -561,9 +635,13 @@ func (c *Client) runSession(ctx context.Context, ws *websocket.Conn) sessionResu
 		_ = ws.Close()
 	}()
 
-	_ = ws.SetReadDeadline(time.Now().Add(idle))
+	_ = ws.SetReadDeadline(time.Now().Add(s.deadAfter()))
+	maxRx := maxFrameBytes
+	if c.codec != nil {
+		maxRx = edgecodec.MaxBody // the hello's field is 16 bits wide
+	}
 	hello := helloFrame{V: protocolVersion, Type: "hello", FW: "agentruntime-cli/" + c.opts.Version, Capabilities: c.caps,
-		Device: c.helloDevice()}
+		HeartbeatS: c.opts.HeartbeatS, MaxRx: maxRx, Device: c.helloDevice()}
 	if len(c.mcp) > 0 {
 		hello.Limits = &frameLimits{MCPFrameBytes: maxMCPFrameBytes}
 	}
@@ -571,7 +649,8 @@ func (c *Client) runSession(ctx context.Context, ws *websocket.Conn) sessionResu
 		c.log.Printf("connect: sending hello failed: %v", err)
 		return res
 	}
-	c.debugf("connect: connected; hello sent")
+	c.debugf("connect: connected; hello sent (%s frames)", c.codecName())
+	go s.pingLoop()
 
 	for {
 		mt, data, err := ws.ReadMessage()
@@ -581,13 +660,32 @@ func (c *Client) runSession(ctx context.Context, ws *websocket.Conn) sessionResu
 			}
 			return res
 		}
-		_ = ws.SetReadDeadline(time.Now().Add(idle))
-		if mt != websocket.TextMessage {
-			continue
-		}
-		if len(data) > maxFrameBytes && (len(data) > int(s.mcpLimit.Load()) || !isMCPRequestFrame(data)) {
-			c.log.Printf("connect: ignored a frame of %d bytes (over the limit)", len(data))
-			continue
+		// Any frame counts as the relay being alive; the relay no longer pings.
+		s.lastRx.Store(time.Now().UnixNano())
+		_ = ws.SetReadDeadline(time.Now().Add(s.deadAfter()))
+		if c.codec != nil {
+			if mt != websocket.BinaryMessage {
+				c.log.Printf("connect: ignored a text frame on a compact connection")
+				continue
+			}
+			if len(data) > maxFrameBytes && (len(data) > int(s.mcpLimit.Load()) || !isMCPCompactFrame(data)) {
+				c.log.Printf("connect: ignored a frame of %d bytes (over the limit)", len(data))
+				continue
+			}
+			js, err := c.codec.Decode(data)
+			if err != nil {
+				c.log.Printf("connect: ignored a compact frame that cannot be read: %v", err)
+				continue
+			}
+			data = js
+		} else {
+			if mt != websocket.TextMessage {
+				continue
+			}
+			if len(data) > maxFrameBytes && (len(data) > int(s.mcpLimit.Load()) || !isMCPRequestFrame(data)) {
+				c.log.Printf("connect: ignored a frame of %d bytes (over the limit)", len(data))
+				continue
+			}
 		}
 		if checkJSONDepth(data, maxJSONDepth) != nil {
 			c.log.Printf("connect: ignored a frame that is not valid JSON or nested too deep")
@@ -607,6 +705,10 @@ func (c *Client) runSession(ctx context.Context, ws *websocket.Conn) sessionResu
 			first := !res.welcomed
 			newSession := first || (f.Epoch != 0 && f.Epoch != s.epoch)
 			res.welcomed = true
+			if f.HeartbeatS > 0 && int64(f.HeartbeatS) != s.hb.Load() {
+				s.hb.Store(int64(f.HeartbeatS))
+				_ = ws.SetReadDeadline(time.Now().Add(s.deadAfter()))
+			}
 			if limit := welcomeMCPLimit(f.Limits); int64(limit) != s.mcpLimit.Load() {
 				// Only this read loop changes the socket's read limit.
 				s.mcpLimit.Store(int64(limit))
@@ -748,6 +850,9 @@ func (c *Client) beginSession(epoch, generation int64) {
 	}
 	gen := c.generation
 	c.admitMu.Unlock()
+	if c.codec != nil {
+		c.codec.SetGeneration(uint32(gen))
+	}
 	if c.jr != nil {
 		if err := c.jr.setGeneration(gen); err != nil {
 			c.log.Printf("connect: the journal could not store the generation: %v", err)
@@ -943,8 +1048,15 @@ func (c *Client) sendAnswer(frame []byte) {
 	if frame == nil || c.dead.Load() {
 		return
 	}
-	if s := c.readySession(); s != nil && s.send(frame) == nil {
-		return
+	if s := c.readySession(); s != nil {
+		err := s.send(frame)
+		if err == nil {
+			return
+		}
+		if errors.Is(err, errUnencodable) {
+			c.log.Printf("connect: a command answer was dropped: %v", err)
+			return
+		}
 	}
 	c.mu.Lock()
 	if len(c.answers) >= maxPendingAnswers {
@@ -966,7 +1078,16 @@ func (c *Client) flushAnswers() {
 	c.answers = nil
 	c.mu.Unlock()
 	for i, f := range list {
-		if s == nil || s.send(f) != nil {
+		if s == nil {
+			c.mu.Lock()
+			c.answers = append(append([][]byte(nil), list[i:]...), c.answers...)
+			c.mu.Unlock()
+			return
+		}
+		if err := s.send(f); errors.Is(err, errUnencodable) {
+			c.log.Printf("connect: a command answer was dropped: %v", err)
+			continue
+		} else if err != nil {
 			c.mu.Lock()
 			c.answers = append(append([][]byte(nil), list[i:]...), c.answers...)
 			c.mu.Unlock()
@@ -1109,6 +1230,64 @@ func (c *Client) onMCPRequest(ctx context.Context, s *session, f inbound) {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Helpers.
+
+// isMCPCompactFrame reports whether a compact frame is an mcp_request: the only frame that may be over 64 KB.
+func isMCPCompactFrame(data []byte) bool { return edgecodec.Opcode(data) == edgecodec.OpMCPRequest }
+
+// codecName is "json" or "compact", for logs.
+func (c *Client) codecName() string {
+	if c.codec != nil {
+		return CodecCompact
+	}
+	return CodecJSON
+}
+
+// hbUnit is the length of one heartbeat second (a second; tests shorten it).
+func (c *Client) hbUnit() time.Duration {
+	if c.opts.HeartbeatUnit > 0 {
+		return c.opts.HeartbeatUnit
+	}
+	return time.Second
+}
+
+// requestedHeartbeat is the heartbeat in seconds used until a welcome names one: the one asked for, else 120.
+func (c *Client) requestedHeartbeat() int {
+	if c.opts.HeartbeatS > 0 {
+		return c.opts.HeartbeatS
+	}
+	return defaultHeartbeatS
+}
+
+// deadAfter is how long nothing may arrive before the connection counts as dead: H + 30 s.
+func (s *session) deadAfter() time.Duration {
+	return time.Duration(s.hb.Load()+heartbeatSlack) * s.c.hbUnit()
+}
+
+// pingLoop sends a ping whenever nothing has been received for H seconds (and again after another H of silence).
+// It ends with the connection.
+func (s *session) pingLoop() {
+	var lastPing time.Time
+	for {
+		last := time.Unix(0, s.lastRx.Load())
+		if lastPing.After(last) {
+			last = lastPing
+		}
+		wait := time.Until(last.Add(time.Duration(s.hb.Load()) * s.c.hbUnit()))
+		if wait > 0 {
+			t := time.NewTimer(wait)
+			select {
+			case <-s.done:
+				t.Stop()
+				return
+			case <-t.C:
+			}
+			continue
+		}
+		_ = s.sendJSON(simpleFrame{V: protocolVersion, Type: "ping"})
+		lastPing = time.Now()
+		s.c.debugf("connect: nothing received for %ds; sent a ping", s.hb.Load())
+	}
+}
 
 // isMCPRequestFrame reports whether a frame is an mcp_request: the only frame that may be over 64 KB.
 func isMCPRequestFrame(data []byte) bool {
