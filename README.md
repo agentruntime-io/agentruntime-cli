@@ -642,6 +642,24 @@ earlier session, and stops when the key is revoked. Device frames are limited to
 may be larger when the platform allows it (4 MB by default; `connect` prints the limit on connect); an answer
 over the limit is returned to the caller as a 502 with a JSON-RPC error.
 
+### Frame encoding and keep-alive
+
+- **`--codec json|compact`** (default `json`). `json` sends readable text frames, which helps when you debug a
+  local MCP server. `compact` sends the same frames as small binary messages, which uses far fewer bytes on a
+  metered or slow link. The platform picks the form from the first frame, so nothing needs changing there. MCP
+  calls use the same encoding, and an MCP frame over 64 KB still works. Command ids look different in
+  compact mode (a short hex key instead of `cmd_...`), so do not switch codecs while a state directory holds a
+  journal you still need to match with the platform's records.
+- **`--heartbeat SECONDS`** (default `0`, meaning the platform decides). `connect` sends a ping when it has
+  received nothing for that long, and treats the connection as dead, then reconnects with the usual backoff, when
+  nothing has arrived for 30 seconds more. The platform no longer pings. It answers the value you ask for with the
+  one it applies (120 seconds by default, kept between 30 and 240), and `connect` uses the applied value. Any
+  frame that arrives counts, so a busy connection sends no pings.
+
+```sh
+agentruntime connect --codec compact --heartbeat 60
+```
+
 ### Reliability (Edge protocol v2)
 
 `connect` speaks version 2 of the Edge frames; the platform refuses older clients. It keeps two files in a state

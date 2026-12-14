@@ -171,7 +171,7 @@ func TestReconnectBackoffAndCloseReasons(t *testing.T) {
 	}
 	edge.setPlan(401, 503)
 	cfg := mustConfig(t, `{"url":`+jsonString(edge.url())+`,"mcp_servers":[{"key":"files","url":"http://127.0.0.1:1/mcp"}]}`)
-	stop, logs := startClient(t, Options{Config: cfg, Key: testKey, Backoff: backoff, WelcomeTimeout: 300 * time.Millisecond, IdleTimeout: 400 * time.Millisecond})
+	stop, logs := startClient(t, Options{Config: cfg, Key: testKey, Backoff: backoff, WelcomeTimeout: 300 * time.Millisecond, HeartbeatS: 2, HeartbeatUnit: 10 * time.Millisecond})
 
 	// 401, 503, then a session that is replaced.
 	c := edge.accept(5 * time.Second)

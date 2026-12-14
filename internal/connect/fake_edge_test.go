@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/agentruntime-io/agentruntime-mcp-go/relay/edgecodec"
 )
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -218,14 +220,55 @@ type fakeConn struct {
 	wmu      sync.Mutex
 	frames   chan map[string]json.RawMessage
 	closed   chan struct{}
+
+	// codec is the relay's side of a compact session: set by the read loop when the first frame is a binary hello
+	// (the hello decides the codec, as on the router). first is the first frame's first byte.
+	codec *edgecodec.Session
+	first atomic.Int32
 }
+
+// compact reports whether the client opened a compact session.
+func (c *fakeConn) compact() bool { return c.first.Load() == 1 }
 
 func (c *fakeConn) read() {
 	defer close(c.closed)
 	for {
-		_, data, err := c.ws.ReadMessage()
+		mt, data, err := c.ws.ReadMessage()
 		if err != nil {
 			return
+		}
+		if mt == websocket.BinaryMessage {
+			if c.codec == nil {
+				c.first.Store(int32(data[0]))
+				if data[0] != 0x01 {
+					c.t.Errorf("a binary first frame must start with 0x01, not 0x%02x", data[0])
+					return
+				}
+				c.codec = edgecodec.NewSession()
+			}
+			js, err := c.codec.Decode(data)
+			if err != nil {
+				c.t.Errorf("client sent a compact frame the relay cannot read: %v", err)
+				continue
+			}
+			if c.codec.Table() == nil {
+				var hello struct {
+					Capabilities json.RawMessage `json:"capabilities"`
+				}
+				_ = json.Unmarshal(js, &hello)
+				tab, err := edgecodec.DynamicTable(hello.Capabilities)
+				if err != nil {
+					c.t.Errorf("the compact hello's capabilities: %v", err)
+					return
+				}
+				c.codec.SetTable(tab)
+			}
+			data = js
+		} else if c.codec != nil {
+			c.t.Errorf("client sent a text frame on a compact session")
+			continue
+		} else if len(data) > 0 {
+			c.first.CompareAndSwap(0, 2)
 		}
 		var m map[string]json.RawMessage
 		if json.Unmarshal(data, &m) != nil {
@@ -241,21 +284,33 @@ func (c *fakeConn) read() {
 
 func (c *fakeConn) send(v any) {
 	c.t.Helper()
-	b, _ := json.Marshal(v)
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	if err := c.ws.WriteMessage(websocket.TextMessage, b); err != nil {
+	if err := c.write(v); err != nil {
 		c.t.Errorf("send: %v", err)
 	}
 }
 
-// trySend sends a frame and ignores a closed connection.
-func (c *fakeConn) trySend(v any) {
+// write sends a frame as one text message, or as compact binary messages on a compact session.
+func (c *fakeConn) write(v any) error {
 	b, _ := json.Marshal(v)
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	_ = c.ws.WriteMessage(websocket.TextMessage, b)
+	if c.codec == nil {
+		return c.ws.WriteMessage(websocket.TextMessage, b)
+	}
+	msgs, err := c.codec.Encode(b)
+	if err != nil {
+		return err
+	}
+	for _, m := range msgs {
+		if err := c.ws.WriteMessage(websocket.BinaryMessage, m); err != nil {
+			return err
+		}
+	}
+	return nil
 }
+
+// trySend sends a frame and ignores a closed connection.
+func (c *fakeConn) trySend(v any) { _ = c.write(v) }
 
 // expect waits for the next frame of type typ (and, when id is set, that id), dropping pongs and other types.
 func (c *fakeConn) expect(typ, id string, d time.Duration) map[string]json.RawMessage {

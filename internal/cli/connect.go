@@ -17,7 +17,8 @@ import (
 )
 
 func (a *App) connectCmd() *cobra.Command {
-	var cfgPath string
+	var cfgPath, codec string
+	var heartbeat int
 	var check, verbose bool
 	cmd := &cobra.Command{
 		Use:   "connect",
@@ -75,11 +76,24 @@ state_dir, by default the key_file's directory or the config file's. "outcomes":
 the source writes each event's outcome (persisted, buffered_volatile, rejected_capacity,
 ...) as a JSON line to the source program's stdin.
 
+Frames: --codec json (the default) sends readable JSON text frames, which helps when
+you debug a local MCP server. --codec compact sends the same frames in a small binary
+form, far fewer bytes on a metered or slow link. The platform picks the form from the
+first frame, so no setting is needed on its side. Command ids look different in compact
+mode (a short hex key instead of cmd_...), so do not switch codecs while a state
+directory still holds a journal you need to match against the platform's records.
+
+Keep-alive: connect pings the platform when it has received nothing for H seconds, and
+reconnects (with the usual backoff) when nothing arrives for H + 30 seconds. The platform
+does not ping. --heartbeat asks for H; 0, the default, lets the platform decide (120 s by
+default, 30-240 s allowed); the value the platform answers is the one used.
+
 Only what the platform accepts (shown on connect) is usable; new or loosened commands
 wait for approval in the Console. Reconnects with backoff; stops when the key is revoked.`,
 		Example: `  agentruntime connect --check                 # check the config, print the capability document
   agentruntime connect                         # connect with the default config
   agentruntime connect --config ./edge.json -v
+  agentruntime connect --codec compact --heartbeat 60   # binary frames, ping after 60 s of silence
   AGENTRUNTIME_EDGE_PROVISIONING_KEY=arp_… agentruntime connect   # first run of a provisioned machine`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -125,17 +139,25 @@ wait for approval in the Console. Reconnects with backoff; stops when the key is
 					logger.Printf("this machine waits for an admin's approval in the Console; connecting keeps retrying until then")
 				}
 			}
+			if codec != connect.CodecJSON && codec != connect.CodecCompact {
+				return &ExitErr{Code: ExitUsage, Err: fmt.Errorf("--codec must be json or compact, not %q", codec)}
+			}
+			if heartbeat < 0 || heartbeat > 3600 {
+				return &ExitErr{Code: ExitUsage, Err: errors.New("--heartbeat must be 0 (the platform decides) or 1-3600 seconds")}
+			}
 			key, err := cfg.ResolveKey(os.Getenv)
 			if err != nil {
 				return &ExitErr{Code: ExitUsage, Err: err}
 			}
 			err = connect.Run(ctx, connect.Options{
-				Config:  cfg,
-				Key:     key,
-				Keys:    cfg.KeyStore(),
-				Version: version.Version,
-				Logger:  logger,
-				Verbose: verbose,
+				Config:     cfg,
+				Key:        key,
+				Keys:       cfg.KeyStore(),
+				Version:    version.Version,
+				Logger:     logger,
+				Verbose:    verbose,
+				Codec:      codec,
+				HeartbeatS: heartbeat,
 			})
 			if errors.Is(err, connect.ErrRevoked) {
 				return &ExitErr{Code: ExitError, Err: err}
@@ -145,6 +167,8 @@ wait for approval in the Console. Reconnects with backoff; stops when the key is
 	}
 	cmd.Flags().StringVarP(&cfgPath, "config", "c", "", "connect config file (default <user config dir>/agentruntime/connect.json)")
 	cmd.Flags().BoolVar(&check, "check", false, "check the config and print the capability document, without connecting")
+	cmd.Flags().StringVar(&codec, "codec", connect.CodecJSON, "frame encoding: json (readable text) or compact (small binary frames)")
+	cmd.Flags().IntVar(&heartbeat, "heartbeat", 0, "seconds of silence before connect pings the platform (0 = the platform decides, 120 by default)")
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "log every frame type (never payloads or the key)")
 	return cmd
 }
