@@ -55,7 +55,7 @@ agentruntime run <workflow-id> --wait
 | Workflows | `run`, `await`, `inspect`, `approve`, `reject`, `workflows`, `runs`, `tasks` |
 | Raw tools | `tools list`, `tools describe`, `tools call` (alias: `call`) |
 | Platform | `catalog`, `tenantdata`, `secrets` (alias `vault`), `pats`, `analytics`, `projects` |
-| Edge | `connect`: local MCP servers and programs for workflows, no tunnel |
+| Edge | `connect`: local MCP servers and programs for workflows, no tunnel; `firmware`: sign and upload firmware; `edge profile code`: generated device code for a profile version |
 | Maintenance | `upgrade`, `version` |
 
 Run `agentruntime <command> --help` for details and examples.
@@ -719,6 +719,21 @@ agentruntime firmware upload pump-1.4.0.arfw
 - `upload` needs the workspace admin right. `--register-key` registers the public key first (once per key); a key
   that was revoked in the Console cannot be used again.
 - Images are at most 16 MiB; each product, target and version can be uploaded once.
+
+## Device profile code (AgentRuntime Edge)
+
+Print the device code the platform generates for a published (or deprecated) version of a device profile,
+as an Arduino header or a MicroPython module. The profile is its id (`prf_...`) or its slug, then `@` and the version.
+
+```sh
+agentruntime edge profile code platform.relay_button@1 --lang arduino
+agentruntime edge profile code platform.relay_button@1 --lang micropython -o relay_button.py
+agentruntime edge profile code prf_0123456789abcdef@2 --lang arduino --namespace pump -o profile.h
+```
+
+- `--lang` is required: `arduino` or `micropython`. `--namespace` is passed to the server as is.
+- The code is printed exactly as the server made it; `-o FILE` writes it to a file (created or replaced).
+- A draft version has no code: the command exits `1` and shows the server's reason.
 
 ## Scripting and coding agents
 
