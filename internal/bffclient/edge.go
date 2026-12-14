@@ -19,23 +19,26 @@ import (
 const (
 	edgeSigningKeysPath = "/v1/edge/signing-keys"
 	edgeFirmwarePath    = "/v1/edge/firmware"
+	edgeProfilesPath    = "/v1/edge/profiles"
 	// The BFF mounts the work-service file routes under /v1/work (docs/work/WORK_FILE_STORAGE.md).
 	workFilesPath = "/v1/work/files"
 )
 
 var edgeFallbacks = fallbackSet{
 	byCode: map[string]string{
-		"invalid_manifest":   "The manifest is not valid.",
-		"not_canonical":      "The manifest is not in canonical form (sorted keys, no whitespace). Create it with `agentruntime firmware sign`.",
-		"untrusted_key":      "The manifest is signed with a key that is not registered in this workspace. Register the public key first (--register-key, or in the Console).",
-		"key_revoked":        "The signing key was revoked in this workspace. Revocation is final: sign with another key.",
-		"bad_signature":      "The signature does not match the manifest and the registered key.",
-		"image_mismatch":     "The uploaded image does not match the size or SHA-256 in the manifest.",
-		"quota_exceeded":     "This workspace has reached its firmware storage limit. Delete firmware that is no longer used.",
-		"version_exists":     "This product, target and version is already uploaded. Use a new version number.",
-		"invalid_public_key": "The public key must be one PEM PUBLIC KEY block on P-256.",
-		"key_limit":          "This workspace already has 50 signing keys (revoked ones count).",
-		"rate_limited":       "Too many requests.",
+		"invalid_manifest":      "The manifest is not valid.",
+		"not_canonical":         "The manifest is not in canonical form (sorted keys, no whitespace). Create it with `agentruntime firmware sign`.",
+		"untrusted_key":         "The manifest is signed with a key that is not registered in this workspace. Register the public key first (--register-key, or in the Console).",
+		"key_revoked":           "The signing key was revoked in this workspace. Revocation is final: sign with another key.",
+		"bad_signature":         "The signature does not match the manifest and the registered key.",
+		"image_mismatch":        "The uploaded image does not match the size or SHA-256 in the manifest.",
+		"quota_exceeded":        "This workspace has reached its firmware storage limit. Delete firmware that is no longer used.",
+		"version_exists":        "This product, target and version is already uploaded. Use a new version number.",
+		"invalid_public_key":    "The public key must be one PEM PUBLIC KEY block on P-256.",
+		"key_limit":             "This workspace already has 50 signing keys (revoked ones count).",
+		"rate_limited":          "Too many requests.",
+		"profile_not_published": "Only a published or deprecated version of a profile has code. Publish the version first.",
+		"profile_not_found":     "No such profile or version.",
 	},
 	byStatus: func(status int) string {
 		switch status {
@@ -232,4 +235,20 @@ func (c *Client) putExternal(ctx context.Context, address string, headers map[st
 		return nil, fmt.Errorf("storage refused the image upload (HTTP %d)", resp.StatusCode)
 	}
 	return resp.Header, nil
+}
+
+// ProfileCode returns the generated device code of one published or deprecated version of a device profile, as the
+// plain text the server sent. id is a profile id (prf_...) or its slug; lang is "arduino" or "micropython"; namespace is
+// optional. The text is returned exactly as received.
+func (c *Client) ProfileCode(ctx context.Context, id string, version int, lang, namespace string) (string, error) {
+	q := url.Values{"lang": {lang}}
+	if namespace != "" {
+		q.Set("namespace", namespace)
+	}
+	// send sets the path on the URL, which escapes it, so the id is passed as it is (the caller refuses a "/").
+	r, err := c.callWith(ctx, edgeFallbacks, http.MethodGet, fmt.Sprintf("%s/%s/versions/%d/code", edgeProfilesPath, id, version), q, nil)
+	if err != nil {
+		return "", err
+	}
+	return string(r.Body), nil
 }
